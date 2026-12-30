@@ -1,5 +1,5 @@
 import { all, batch, first, run } from "./db";
-import { auditSeo, checkHttp, checkLink, checkSsl, extractLinks, hostOf, runCustomCheck } from "./checks";
+import { allCloudflare, auditSeo, checkHttp, checkLink, checkSsl, extractLinks, hostOf, runCustomCheck } from "./checks";
 import { auditSecurity } from "./security";
 import { alertsPaused, deliverAlert, getSettings, randomId, type Settings } from "./alerts";
 import type { CustomCheck, Env, Incident, Site } from "./types";
@@ -55,9 +55,9 @@ async function httpPass(env: Env, now: number, settingsFor: SettingsLookup) {
 }
 
 async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promise<void> {
-  const previous = await first<{ detail: string | null }>(
+  const previous = await first<{ detail: string | null; ts: number; ok: number }>(
     env,
-    "SELECT detail FROM checks WHERE site_id = ? AND kind = 'http' ORDER BY ts DESC LIMIT 1",
+    "SELECT detail, ts, ok FROM checks WHERE site_id = ? AND kind = 'http' ORDER BY ts DESC LIMIT 1",
     [site.id],
   );
   const result = await checkHttp(site.url);
@@ -117,7 +117,13 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
 
   // What moved since the last check, said in full rather than "something changed".
   try {
-    const diffs = diffAgainst(previous?.detail ?? null, result);
+    // A change only counts when there is a recent, comparable baseline behind
+    // it. Comparing against a check from hours ago, or against an error page,
+    // reports the site as it already was - which is how a change log turns into
+    // noise and stops being read.
+    const freshBaseline = !!previous && ts - previous.ts <= Math.max(3 * (site.interval_minutes || 5) * 60_000, 20 * 60_000);
+    const comparable = !!previous && previous.ok === 1 && result.ok;
+    const diffs = freshBaseline && comparable ? diffAgainst(previous?.detail ?? null, result) : [];
     if (diffs.length) {
       await batch(
         env,
@@ -126,7 +132,18 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
           params: [site.id, change.kind, change.field, ts, change.from, change.to],
         })),
       );
-      const worthTelling = diffs.filter((change) => change.kind !== "content" || change.alert === true);
+      // A field that already changed in the last six hours does not get a second
+      // message: a site whose headers flap between checks would otherwise page
+      // him every few minutes. The log still records both, so nothing is hidden.
+      const recently = await all<{ field: string }>(
+        env,
+        "SELECT DISTINCT field FROM changes WHERE site_id = ? AND ts > ? AND ts < ?",
+        [site.id, ts - 6 * 3_600_000, ts],
+      );
+      const cooled = new Set(recently.map((row) => row.field));
+      const worthTelling = diffs.filter(
+        (change) => (change.kind !== "content" || change.alert === true) && !cooled.has(change.field),
+      );
       if (worthTelling.length && !pause.paused) {
         const lines = worthTelling
           .slice(0, 5)
@@ -140,8 +157,9 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
         });
       }
     }
-  } catch {
-    /* a diff must never break a check */
+  } catch (error) {
+    // A diff must never break a check, but it must not fail silently either.
+    await mark(env, "change_error", (error instanceof Error ? error.stack ?? error.message : String(error)).slice(0, 400));
   }
 
   if (!result.ok) {
@@ -518,13 +536,14 @@ type StoredDetail = {
     words?: number;
     hash?: string;
     samples?: string[];
+    proxied?: boolean;
     headers?: Record<string, string | null>;
   };
   dns?: { v4?: string[]; v6?: string[] };
   server?: string | null;
 };
 
-function diffAgainst(rawPrevious: string | null, result: { fingerprint: { title: string | null; description: string | null; h1: number; words: number; hash: string; samples: string[]; headers: Record<string, string | null> } | null; dns: { v4: string[]; v6: string[] } | null }): Diff[] {
+function diffAgainst(rawPrevious: string | null, result: { fingerprint: { title: string | null; description: string | null; h1: number; words: number; hash: string; samples: string[]; proxied: boolean; headers: Record<string, string | null> } | null; dns: { v4: string[]; v6: string[] } | null }): Diff[] {
   if (!rawPrevious || !result.fingerprint) return [];
   let previous: StoredDetail;
   try {
@@ -537,15 +556,17 @@ function diffAgainst(rawPrevious: string | null, result: { fingerprint: { title:
   const now = result.fingerprint;
   const diffs: Diff[] = [];
 
-  const add = (kind: string, field: string, label: string, from: unknown, to: unknown) => {
+  const add = (kind: string, field: string, label: string, from: unknown, to: unknown, alert = false) => {
     const a = from === undefined || from === null ? null : String(from);
     const b = to === undefined || to === null ? null : String(to);
     if (a === b) return;
-    diffs.push({ kind, field, label, from: a, to: b });
+    diffs.push({ kind, field, label, from: a, to: b, alert });
   };
 
-  add("content", "title", "Title", before.title ?? null, now.title ?? null);
-  add("content", "description", "Description", before.description ?? null, now.description ?? null);
+  // A new title or meta description is a deliberate, meaningful edit, so it
+  // rings. Body text stays quiet unless the page was mostly replaced.
+  add("content", "title", "Title", before.title ?? null, now.title ?? null, true);
+  add("content", "description", "Description", before.description ?? null, now.description ?? null, true);
   if (before.hash && before.hash !== now.hash && (before.title ?? null) === (now.title ?? null)) {
     // How much of the page is new? Small edits stay in the log; a page whose
     // text was mostly replaced is how defacement looks, so that one alerts.
@@ -571,12 +592,27 @@ function diffAgainst(rawPrevious: string | null, result: { fingerprint: { title:
     add(name === "server" ? "server" : "headers", name, name, beforeValue, value ?? null);
   }
 
-  const beforeV4 = (previous.dns?.v4 ?? []).slice().sort().join(", ");
-  const nowV4 = (result.dns?.v4 ?? []).slice().sort().join(", ");
-  add("dns", "a", "A record", beforeV4 || null, nowV4 || null);
-  const beforeV6 = (previous.dns?.v6 ?? []).slice().sort().join(", ");
-  const nowV6 = (result.dns?.v6 ?? []).slice().sort().join(", ");
-  add("dns", "aaaa", "AAAA record", beforeV6 || null, nowV6 || null);
+  // A proxied site answers with a different anycast address on almost every
+  // query. That is the proxy working, not the site changing, so addresses are
+  // only compared when the site is not behind one - and when the proxy state
+  // itself moves, that is the change worth reporting.
+  const proxiedKnown = typeof before.proxied === "boolean";
+  const proxiedBefore = before.proxied === true;
+  const proxiedNow = now.proxied === true;
+  if (proxiedKnown && proxiedBefore !== proxiedNow) {
+    add("dns", "proxy", "Proxy", proxiedBefore ? "behind Cloudflare" : "direct to origin", proxiedNow ? "behind Cloudflare" : "direct to origin");
+  } else if (proxiedKnown && !proxiedNow) {
+    const beforeV4 = (previous.dns?.v4 ?? []).slice().sort();
+    const nowV4 = (result.dns?.v4 ?? []).slice().sort();
+    const beforeV6 = (previous.dns?.v6 ?? []).slice().sort();
+    const nowV6 = (result.dns?.v6 ?? []).slice().sort();
+    const rotating =
+      (allCloudflare(beforeV4) && allCloudflare(nowV4)) || (allCloudflare(beforeV6) && allCloudflare(nowV6));
+    if (!rotating) {
+      add("dns", "a", "A record", beforeV4.join(", ") || null, nowV4.join(", ") || null);
+      add("dns", "aaaa", "AAAA record", beforeV6.join(", ") || null, nowV6.join(", ") || null);
+    }
+  }
 
   return diffs;
 }

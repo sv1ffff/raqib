@@ -33,6 +33,8 @@ export type Fingerprint = {
   hash: string;
   /** A handful of phrases from the visible text, used to measure how much of the page was replaced. */
   samples: string[];
+  /** Behind Cloudflare or not: a proxied site's addresses rotate by design. */
+  proxied: boolean;
   headers: Record<string, string | null>;
 };
 
@@ -218,7 +220,8 @@ function fingerprintOf(html: string, headers: Headers): Fingerprint {
   const words = text ? text.split(" ").length : 0;
   const headerMap: Record<string, string | null> = {};
   for (const name of FINGERPRINT_HEADERS) headerMap[name] = headers.get(name);
-  return { title, description, h1, words, hash: hashText(text), samples: samplePhrases(text), headers: headerMap };
+  const proxied = !!(headers.get("cf-ray") || /cloudflare/i.test(headers.get("server") ?? ""));
+  return { title, description, h1, words, hash: hashText(text), samples: samplePhrases(text), proxied, headers: headerMap };
 }
 
 /** Twelve evenly spaced five-word phrases: enough to tell a rewrite from an edit. */
@@ -724,4 +727,58 @@ export async function runCustomCheck(
   } catch (e) {
     return { ok: false, note: describeError(e), ms: Date.now() - started, status: null, finalUrl: null };
   }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Cloudflare's own address space                                     */
+/* ------------------------------------------------------------------ */
+
+const CF_V4: [string, number][] = [
+  ["104.16.0.0", 12],
+  ["172.64.0.0", 13],
+  ["162.158.0.0", 15],
+  ["188.114.96.0", 20],
+  ["188.114.97.0", 20],
+  ["141.101.64.0", 18],
+  ["108.162.192.0", 18],
+  ["190.93.240.0", 20],
+  ["131.0.72.0", 22],
+  ["173.245.48.0", 20],
+  ["103.21.244.0", 22],
+  ["103.22.200.0", 22],
+  ["103.31.4.0", 22],
+  ["197.234.240.0", 22],
+  ["198.41.128.0", 17],
+];
+
+const CF_V6 = ["2606:4700:", "2803:f800:", "2405:b500:", "2405:8100:", "2a06:98c0:", "2c0f:f248:"];
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    const octet = Number(part);
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return null;
+    value = value * 256 + octet;
+  }
+  return value;
+}
+
+/** True when every address is inside Cloudflare's range, where rotation is normal. */
+export function allCloudflare(addresses: string[]): boolean {
+  if (!addresses.length) return false;
+  return addresses.every((address) => {
+    const ip = address.trim();
+    if (ip.includes(":")) return CF_V6.some((prefix) => ip.toLowerCase().startsWith(prefix));
+    const value = ipv4ToInt(ip);
+    if (value === null) return false;
+    return CF_V4.some(([network, bits]) => {
+      const base = ipv4ToInt(network);
+      if (base === null) return false;
+      const mask = bits === 0 ? 0 : (-1 << (32 - bits)) >>> 0;
+      return (value & mask) === (base & mask);
+    });
+  });
 }
