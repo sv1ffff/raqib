@@ -688,6 +688,8 @@ async function prune(env: Env, now: number) {
   await run(env, "DELETE FROM checks WHERE kind != 'http' AND ts < ?", [now - 30 * 86_400_000]);
   await run(env, "DELETE FROM rollup_hourly WHERE hour < ?", [Math.floor((now - 400 * 86_400_000) / 3_600_000)]);
   await run(env, "DELETE FROM maintenance WHERE ends_at < ?", [now - 7 * 86_400_000]);
+  await run(env, "DELETE FROM changes WHERE ts < ?", [now - 90 * 86_400_000]);
+  await run(env, "DELETE FROM security_snapshots WHERE ts < ?", [now - 60 * 86_400_000]);
   await run(env, "DELETE FROM alerts WHERE ts < ?", [now - 90 * 86_400_000]);
   await run(env, "DELETE FROM sessions WHERE expires_at < ?", [now]);
 }
