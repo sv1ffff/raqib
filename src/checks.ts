@@ -355,12 +355,17 @@ function matchAttr(html: string, tagRe: RegExp, attr: string): string | null {
 
 function decodeEntities(input: string): string {
   return input
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => codePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec: string) => codePoint(parseInt(dec, 10)))
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
     .replace(/&nbsp;/g, " ");
+}
+
+function codePoint(value: number): string {
+  return Number.isFinite(value) && value >= 0 && value <= 0x10ffff ? String.fromCodePoint(value) : "";
 }
 
 /* ------------------------------------------------------------------ */

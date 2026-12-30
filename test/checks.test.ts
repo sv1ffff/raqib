@@ -145,6 +145,20 @@ describe("auditSeo", () => {
     const report = await auditSeo("https://example.com");
     expect(report).toMatchObject({ ok: false, score: 0, error: "http 404" });
   });
+
+  it("decodes numeric html entities in the title and description", async () => {
+    const page = goodPage
+      .replace("Raqib watches every site you run around the clock", "Tom&#8217;s guide to watching every site you run")
+      .replace("Uptime, response time, certificates", "Uptime &#x2014; response time, certificates");
+    stubFetch({
+      "https://example.com": () => new Response(page, { status: 200 }),
+      "https://example.com/robots.txt": () => new Response(robotsTxt, { status: 200 }),
+      "https://example.com/sitemap.xml": () => new Response(sitemapXml, { status: 200 }),
+    });
+    const report = await auditSeo("https://example.com");
+    expect(report.title).toBe("Tom’s guide to watching every site you run");
+    expect(report.description).toContain("Uptime — response time");
+  });
 });
 
 describe("extractLinks", () => {
