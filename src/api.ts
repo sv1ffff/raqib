@@ -26,7 +26,7 @@ import {
   verifyTurnstile,
 } from "./signup";
 import { runScheduler } from "./scheduler";
-import type { Env, Site } from "./types";
+import type { CustomCheck, Env, Maintenance, Site } from "./types";
 
 const DAY = 86_400_000;
 
@@ -445,8 +445,8 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       const maxOrder = await first<{ m: number }>(env, "SELECT COALESCE(MAX(sort_order), 0) AS m FROM sites WHERE user_id = ?", [user.id]);
       await run(
         env,
-        "INSERT INTO sites (id, user_id, name, url, enabled, interval_minutes, ssl_warn_days, next_http_at, next_ssl_at, next_seo_at, next_links_at, status, sort_order, created_at) VALUES (?, ?, ?, ?, 1, 5, 14, ?, ?, ?, ?, 'unknown', ?, ?)",
-        [id, user.id, name, normalized, now, now + 30_000, now + 60_000, now + 90_000, (maxOrder?.m ?? 0) + 1, now],
+        "INSERT INTO sites (id, user_id, name, url, enabled, interval_minutes, ssl_warn_days, next_http_at, next_ssl_at, next_seo_at, next_links_at, status, sort_order, created_at, badge_token) VALUES (?, ?, ?, ?, 1, 5, 14, ?, ?, ?, ?, 'unknown', ?, ?, ?)",
+        [id, user.id, name, normalized, now, now + 30_000, now + 60_000, now + 90_000, (maxOrder?.m ?? 0) + 1, now, randomId("").slice(0, 12)],
       );
       const result = await checkHttp(normalized);
       await batch(env, [
@@ -536,6 +536,123 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
         const column = kind === "ssl" ? "next_ssl_at" : kind === "seo" ? "next_seo_at" : "next_links_at";
         await run(env, `UPDATE sites SET ${column} = ? WHERE id = ?`, [now, siteId]);
         return json({ queued: kind });
+      }
+    }
+
+    /* ----------------------------- maintenance ---------------------------- */
+    if (path === "/api/maintenance" && method === "GET") {
+      const rows = await all<Maintenance>(
+        env,
+        "SELECT * FROM maintenance WHERE user_id = ? AND ends_at > ? ORDER BY starts_at",
+        [user.id, Date.now()],
+      );
+      return json({ windows: rows });
+    }
+
+    if (path === "/api/maintenance" && method === "POST") {
+      const body = (await request.json()) as { siteId?: string | null; minutes?: number; note?: string };
+      const minutes = clamp(Number(body.minutes ?? 60), 5, 7 * 24 * 60);
+      const siteId = body.siteId ? String(body.siteId) : null;
+      if (siteId) {
+        const owned = await first<{ id: string }>(env, "SELECT id FROM sites WHERE id = ? AND user_id = ?", [siteId, user.id]);
+        if (!owned) return bad("site not found", 404);
+      }
+      const id = randomId("mnt_");
+      const now = Date.now();
+      await run(
+        env,
+        "INSERT INTO maintenance (id, user_id, site_id, starts_at, ends_at, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [id, user.id, siteId, now, now + minutes * 60_000, (body.note ?? "").slice(0, 120) || null, now],
+      );
+      const window = await first<Maintenance>(env, "SELECT * FROM maintenance WHERE id = ?", [id]);
+      return json({ window }, { status: 201 });
+    }
+
+    const maintenanceMatch = /^\/api\/maintenance\/([^/]+)$/.exec(path);
+    if (maintenanceMatch && method === "DELETE") {
+      await run(env, "DELETE FROM maintenance WHERE id = ? AND user_id = ?", [maintenanceMatch[1], user.id]);
+      return json({ ok: true });
+    }
+
+    /* ---------------------------- custom checks --------------------------- */
+    const customMatch = /^\/api\/sites\/([^/]+)\/checks(?:\/([^/]+))?(?:\/(run))?$/.exec(path);
+    if (customMatch) {
+      const siteId = customMatch[1];
+      const checkId = customMatch[2];
+      const action = customMatch[3];
+      const site = await first<Site>(env, "SELECT * FROM sites WHERE id = ? AND user_id = ?", [siteId, user.id]);
+      if (!site) return bad("site not found", 404);
+
+      if (method === "GET" && !checkId) {
+        const checks = await all<CustomCheck>(
+          env,
+          "SELECT * FROM custom_checks WHERE site_id = ? ORDER BY created_at",
+          [siteId],
+        );
+        return json({ checks });
+      }
+
+      if (method === "POST" && !checkId) {
+        const body = (await request.json()) as {
+          name?: string;
+          kind?: string;
+          url?: string;
+          expect?: string;
+          interval_minutes?: number;
+        };
+        const kind = ["contains", "json", "redirect"].includes(String(body.kind)) ? String(body.kind) : "contains";
+        const target = normalizeUrl(body.url ?? "") ?? (body.url ?? "").trim();
+        if (!target) return bad("enter the address to check");
+        const count = await first<{ n: number }>(env, "SELECT COUNT(*) AS n FROM custom_checks WHERE site_id = ?", [siteId]);
+        if ((count?.n ?? 0) >= 12) return bad("twelve custom checks per site is the limit", 409);
+        const id = randomId("chk_");
+        const now = Date.now();
+        const name = (body.name ?? "").trim().slice(0, 60) || defaultCheckName(kind);
+        const expect = (body.expect ?? "").trim().slice(0, 200) || null;
+        if (kind !== "json" && !expect) return bad("enter what the check should expect");
+        const interval = clamp(Number(body.interval_minutes ?? 5), 1, 1440);
+        await run(
+          env,
+          "INSERT INTO custom_checks (id, site_id, user_id, name, kind, url, expect, enabled, interval_minutes, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+          [id, siteId, user.id, name, kind, target, expect, interval, now, now],
+        );
+        const check = await first<CustomCheck>(env, "SELECT * FROM custom_checks WHERE id = ?", [id]);
+        return json({ check }, { status: 201 });
+      }
+
+      if (checkId && action === "run" && method === "POST") {
+        await run(env, "UPDATE custom_checks SET next_at = ? WHERE id = ? AND site_id = ?", [Date.now(), checkId, siteId]);
+        return json({ queued: checkId });
+      }
+
+      if (checkId && method === "PATCH") {
+        const body = (await request.json()) as { enabled?: boolean; name?: string; expect?: string; interval_minutes?: number };
+        const existing = await first<CustomCheck>(env, "SELECT * FROM custom_checks WHERE id = ? AND site_id = ?", [checkId, siteId]);
+        if (!existing) return bad("check not found", 404);
+        await run(
+          env,
+          "UPDATE custom_checks SET enabled = ?, name = ?, expect = ?, interval_minutes = ? WHERE id = ?",
+          [
+            typeof body.enabled === "boolean" ? (body.enabled ? 1 : 0) : existing.enabled,
+            (body.name ?? existing.name).slice(0, 60),
+            body.expect === undefined ? existing.expect : (body.expect ?? "").trim().slice(0, 200) || null,
+            clamp(Number(body.interval_minutes ?? existing.interval_minutes), 1, 1440),
+            checkId,
+          ],
+        );
+        const check = await first<CustomCheck>(env, "SELECT * FROM custom_checks WHERE id = ?", [checkId]);
+        return json({ check });
+      }
+
+      if (checkId && method === "DELETE") {
+        await batch(env, [
+          { sql: "DELETE FROM custom_checks WHERE id = ? AND site_id = ?", params: [checkId, siteId] },
+          {
+            sql: "UPDATE incidents SET resolved_at = ? WHERE site_id = ? AND kind = 'custom' AND ref = ? AND resolved_at IS NULL",
+            params: [Date.now(), siteId, checkId],
+          },
+        ]);
+        return json({ ok: true });
       }
     }
 
@@ -672,6 +789,12 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
 
 /* ------------------------------- helpers -------------------------------- */
 
+function defaultCheckName(kind: string): string {
+  if (kind === "json") return "JSON endpoint";
+  if (kind === "redirect") return "Redirect";
+  return "Page contains";
+}
+
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.min(max, Math.max(min, Math.round(value)));
@@ -713,10 +836,25 @@ async function overview(env: Env, userId: string) {
   const now = Date.now();
   const since24 = now - DAY;
   const since7 = now - 7 * DAY;
+  const since30 = now - 30 * DAY;
+  const hourFrom = Math.floor(since30 / 3_600_000);
+  const dayFrom = Math.floor(since30 / 86_400_000);
   const mine = "(SELECT id FROM sites WHERE user_id = ?)";
 
-  // One round trip to the database object instead of eight.
-  const [sites, uptimeRows, hourly, recent, bars, incidents, sslRows, alerts] = await select<
+  // One round trip to the database object instead of a dozen.
+  const [
+    sites,
+    uptimeRows,
+    hourly,
+    recent,
+    bars,
+    incidents,
+    sslRows,
+    alerts,
+    month,
+    series,
+    daily,
+  ] = await select<
     [
       Site[],
       { total: number; ok: number; latency: number | null }[],
@@ -735,6 +873,9 @@ async function overview(env: Env, userId: string) {
       }[],
       { site_id: string; not_after: number | null; ok: number }[],
       { id: string; ts: number; title: string; text: string; ok: number; channel: string; site_id: string }[],
+      { site_id: string; total: number; ok: number; sum_latency: number }[],
+      { bucket: number; sum_latency: number; total: number }[],
+      { site_id: string; day: number; total: number; ok: number }[],
     ]
   >(env, [
     { sql: "SELECT * FROM sites WHERE user_id = ? ORDER BY sort_order, created_at", params: [userId] },
@@ -766,12 +907,32 @@ async function overview(env: Env, userId: string) {
       sql: "SELECT a.id, a.ts, a.title, a.text, a.ok, a.channel, a.site_id FROM alerts a JOIN sites s ON s.id = a.site_id WHERE s.user_id = ? ORDER BY a.ts DESC LIMIT 8",
       params: [userId],
     },
+    {
+      sql: `SELECT site_id, SUM(total) AS total, SUM(ok) AS ok, SUM(sum_latency) AS sum_latency FROM rollup_hourly WHERE hour >= ? AND site_id IN ${mine} GROUP BY site_id`,
+      params: [hourFrom, userId],
+    },
+    {
+      sql: `SELECT CAST(hour / 6 AS INTEGER) AS bucket, SUM(sum_latency) AS sum_latency, SUM(total) AS total FROM rollup_hourly WHERE hour >= ? AND site_id IN ${mine} GROUP BY bucket ORDER BY bucket`,
+      params: [hourFrom, userId],
+    },
+    {
+      sql: `SELECT site_id, day, SUM(total) AS total, SUM(ok) AS ok FROM rollup_daily WHERE day >= ? AND site_id IN ${mine} GROUP BY site_id, day ORDER BY day`,
+      params: [dayFrom, userId],
+    },
   ]);
 
   const uptimeRow = uptimeRows[0];
+  const monthTotals = month.reduce(
+    (acc, row) => ({ total: acc.total + (row.total ?? 0), ok: acc.ok + (row.ok ?? 0) }),
+    { total: 0, ok: 0 },
+  );
 
   const siteList = sites.map((site) => {
     const ssl = sslRows.find((row) => row.site_id === site.id);
+    const m = month.find((row) => row.site_id === site.id);
+    const days = daily
+      .filter((row) => row.site_id === site.id)
+      .map((row) => ({ day: row.day, uptime: row.total ? Math.round((row.ok / row.total) * 1000) / 10 : null }));
     return {
       id: site.id,
       name: site.name,
@@ -785,6 +946,9 @@ async function overview(env: Env, userId: string) {
       enabled: site.enabled,
       interval_minutes: site.interval_minutes,
       ssl_days: ssl?.not_after ? Math.floor((ssl.not_after - now) / DAY) : null,
+      uptime30: m?.total ? Math.round(((m.ok ?? 0) / m.total) * 1000) / 10 : null,
+      latency30: m?.total ? Math.round((m.sum_latency ?? 0) / m.total) : null,
+      days,
     };
   });
 
@@ -808,12 +972,18 @@ async function overview(env: Env, userId: string) {
       down: sites.filter((s) => s.status === "down").length,
       unknown: sites.filter((s) => s.status === "unknown").length,
       uptime: totalChecks ? Math.round((okChecks / totalChecks) * 1000) / 10 : null,
+      uptime30: monthTotals.total ? Math.round((monthTotals.ok / monthTotals.total) * 1000) / 10 : null,
       latency: uptimeRow?.latency ? Math.round(uptimeRow.latency) : null,
       openIncidents: incidents.filter((i) => !i.resolved_at).length,
       alerts: alerts.length,
       checks: totalChecks,
+      checks30: monthTotals.total,
     },
     sparkline: hourly.map((row) => ({ t: row.bucket * 3_600_000, v: Math.round(row.avg) })),
+    series30: series.map((row) => ({
+      t: row.bucket * 6 * 3_600_000,
+      v: row.total ? Math.round(row.sum_latency / row.total) : 0,
+    })),
     sites: siteList,
     dots,
     bars: bars
@@ -863,7 +1033,13 @@ async function siteDetail(env: Env, site: Site) {
     [site.id],
   );
 
-  const checks = await all<{ ts: number; ok: number; status_code: number | null; latency_ms: number | null; detail: string | null }>(
+  const checks = await all<{
+    ts: number;
+    ok: number;
+    status_code: number | null;
+    latency_ms: number | null;
+    detail: string | null;
+  }>(
     env,
     "SELECT ts, ok, status_code, latency_ms, detail FROM checks WHERE site_id = ? AND kind = 'http' ORDER BY ts DESC LIMIT 120",
     [site.id],
@@ -872,17 +1048,55 @@ async function siteDetail(env: Env, site: Site) {
   const latency = await all<{ bucket: number; avg: number }>(
     env,
     "SELECT CAST(ts / 3600000 AS INTEGER) AS bucket, AVG(latency_ms) AS avg FROM checks WHERE site_id = ? AND kind = 'http' AND ts >= ? GROUP BY bucket ORDER BY bucket",
-    [site.id, now - 7 * DAY],
+    [site.id, now - DAY],
   );
 
-  const uptime = async (since: number) => {
-    const row = await first<{ total: number; ok: number }>(
-      env,
-      "SELECT COUNT(*) AS total, SUM(ok) AS ok FROM checks WHERE site_id = ? AND kind = 'http' AND ts >= ?",
-      [site.id, since],
-    );
+  const hourFrom = Math.floor((now - 30 * DAY) / 3_600_000);
+  const dayFrom = Math.floor((now - 30 * DAY) / 86_400_000);
+
+  const [uptimeRows, series, daily, customChecks, windows] = await select<
+    [
+      { window: string; total: number; ok: number; sum_latency: number }[],
+      { bucket: number; sum_latency: number; total: number }[],
+      { day: number; total: number; ok: number }[],
+      CustomCheck[],
+      Maintenance[],
+    ]
+  >(env, [
+    {
+      sql: `SELECT CASE WHEN hour >= ? THEN 'd1' WHEN hour >= ? THEN 'd7' ELSE 'd30' END AS window,
+                   SUM(total) AS total, SUM(ok) AS ok, SUM(sum_latency) AS sum_latency
+            FROM rollup_hourly WHERE site_id = ? AND hour >= ? GROUP BY window`,
+      params: [
+        Math.floor((now - DAY) / 3_600_000),
+        Math.floor((now - 7 * DAY) / 3_600_000),
+        site.id,
+        hourFrom,
+      ],
+    },
+    {
+      sql: "SELECT CAST(hour / 6 AS INTEGER) AS bucket, SUM(sum_latency) AS sum_latency, SUM(total) AS total FROM rollup_hourly WHERE site_id = ? AND hour >= ? GROUP BY bucket ORDER BY bucket",
+      params: [site.id, hourFrom],
+    },
+    {
+      sql: "SELECT day, SUM(total) AS total, SUM(ok) AS ok FROM rollup_daily WHERE site_id = ? AND day >= ? GROUP BY day ORDER BY day",
+      params: [site.id, dayFrom],
+    },
+    { sql: "SELECT * FROM custom_checks WHERE site_id = ? ORDER BY created_at", params: [site.id] },
+    {
+      sql: "SELECT * FROM maintenance WHERE user_id = ? AND (site_id IS NULL OR site_id = ?) AND ends_at > ? ORDER BY starts_at",
+      params: [site.user_id, site.id, now],
+    },
+  ]);
+
+  const windowOf = (key: string) => {
+    const row = uptimeRows.find((r) => r.window === key);
     if (!row?.total) return null;
-    return Math.round(((row.ok ?? 0) / row.total) * 1000) / 10;
+    return {
+      uptime: Math.round(((row.ok ?? 0) / row.total) * 1000) / 10,
+      latency: Math.round((row.sum_latency ?? 0) / row.total),
+      checks: row.total,
+    };
   };
 
   const linkCounts = await all<{ status: string; n: number }>(
@@ -896,9 +1110,23 @@ async function siteDetail(env: Env, site: Site) {
     [site.id],
   );
 
+  const latestDetail = (() => {
+    const raw = checks.find((row) => row.detail)?.detail;
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  })();
+
+  const token = await ensureBadgeToken(env, site);
+
   return {
-    site,
+    site: { ...site, badge_token: token },
+    badge: { token, path: `/badge/${token}.svg` },
     ssl,
+    latest: latestDetail,
     seo: {
       current: seoRows[0] ? { ts: seoRows[0].ts, score: seoRows[0].score, issues: JSON.parse(seoRows[0].issues || "[]"), data: JSON.parse(seoRows[0].data || "{}") } : null,
       previous: seoRows[1] ? { ts: seoRows[1].ts, score: seoRows[1].score } : null,
@@ -906,14 +1134,30 @@ async function siteDetail(env: Env, site: Site) {
     incidents,
     checks,
     latency: latency.map((row) => ({ t: row.bucket * 3_600_000, v: Math.round(row.avg) })),
+    series30: series.map((row) => ({
+      t: row.bucket * 6 * 3_600_000,
+      v: row.total ? Math.round(row.sum_latency / row.total) : 0,
+    })),
+    days: daily.map((row) => ({ day: row.day, uptime: row.total ? Math.round((row.ok / row.total) * 1000) / 10 : null })),
     uptime: {
-      d1: await uptime(now - DAY),
-      d7: await uptime(now - 7 * DAY),
-      d30: await uptime(now - 30 * DAY),
+      d1: windowOf("d1"),
+      d7: windowOf("d7"),
+      d30: windowOf("d30"),
     },
+    customChecks,
+    maintenance: windows,
     links: {
       counts: Object.fromEntries(linkCounts.map((row) => [row.status, row.n])),
       broken: brokenLinks,
     },
   };
+}
+
+/** A site without a badge token gets one the first time anybody asks for it. */
+async function ensureBadgeToken(env: Env, site: Site): Promise<string> {
+  const existing = (site as Site & { badge_token?: string | null }).badge_token;
+  if (existing) return existing;
+  const token = randomId("").slice(0, 12);
+  await run(env, "UPDATE sites SET badge_token = ? WHERE id = ? AND badge_token IS NULL", [token, site.id]);
+  return token;
 }
