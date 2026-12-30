@@ -188,4 +188,14 @@ export const SCHEMA_STATEMENTS = [
     data TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_security_site_ts ON security_snapshots (site_id, ts)`,
+  `CREATE TABLE IF NOT EXISTS changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    field TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    old_value TEXT,
+    new_value TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_changes_site_ts ON changes (site_id, ts)`,
 ];

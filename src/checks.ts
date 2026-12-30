@@ -21,7 +21,30 @@ export type HttpResult = {
   dns: DnsInfo | null;
   contentType: string | null;
   finalUrl: string | null;
+  /** What the page said and what the server answered with, for change detection. */
+  fingerprint: Fingerprint | null;
 };
+
+export type Fingerprint = {
+  title: string | null;
+  description: string | null;
+  h1: number;
+  words: number;
+  hash: string;
+  headers: Record<string, string | null>;
+};
+
+const FINGERPRINT_HEADERS = [
+  "server",
+  "content-type",
+  "cache-control",
+  "x-powered-by",
+  "cf-cache-status",
+  "content-security-policy",
+  "strict-transport-security",
+  "x-frame-options",
+  "referrer-policy",
+];
 
 const REDIRECT_MAX = 5;
 const BODY_CAP = 512_000;
@@ -105,10 +128,12 @@ export async function checkHttp(url: string): Promise<HttpResult> {
   let bytes = 0;
   let truncated = false;
   let contentType: string | null = null;
+  let fingerprint: Fingerprint | null = null;
   if (response) {
     contentType = response.headers.get("content-type");
     const declared = Number(response.headers.get("content-length") ?? "");
-    if (Number.isFinite(declared) && declared > 0) {
+    const looksHtml = /text\/html/i.test(contentType ?? "");
+    if (Number.isFinite(declared) && declared > 0 && !looksHtml) {
       bytes = declared;
       truncated = declared > BODY_CAP;
       try {
@@ -117,15 +142,21 @@ export async function checkHttp(url: string): Promise<HttpResult> {
         /* nothing to cancel */
       }
     } else if (response.body) {
+      const chunks: Uint8Array[] = [];
       const reader = response.body.getReader();
       try {
         while (bytes < BODY_CAP) {
           const { done, value } = await reader.read();
           if (done) break;
           bytes += value.byteLength;
+          if (looksHtml && bytes <= BODY_CAP) chunks.push(value);
         }
         truncated = bytes >= BODY_CAP;
         await reader.cancel();
+        if (looksHtml && chunks.length) {
+          const text = new TextDecoder().decode(concat(chunks)).slice(0, BODY_CAP);
+          fingerprint = fingerprintOf(text, response.headers);
+        }
       } catch {
         /* body ended early */
       }
@@ -156,7 +187,48 @@ export async function checkHttp(url: string): Promise<HttpResult> {
     dns,
     contentType,
     finalUrl: chain.length ? chain[chain.length - 1].url : null,
+    fingerprint,
   };
+}
+
+function concat(chunks: Uint8Array[]): Uint8Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function fingerprintOf(html: string, headers: Headers): Fingerprint {
+  const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.replace(/\s+/g, " ").trim() ?? null;
+  const description =
+    /<meta[^>]+name=["']description["'][^>]*content=["']([^"']*)["']/i.exec(html)?.[1]?.trim() ?? null;
+  const h1 = (html.match(/<h1[\s>]/gi) ?? []).length;
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = text ? text.split(" ").length : 0;
+  const headerMap: Record<string, string | null> = {};
+  for (const name of FINGERPRINT_HEADERS) headerMap[name] = headers.get(name);
+  return { title, description, h1, words, hash: hashText(text), headers: headerMap };
+}
+
+/** Small, stable, non-cryptographic: this only has to notice that text moved. */
+function hashText(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 + code, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16)}${h2.toString(16)}`;
 }
 
 function httpError(status: number | null): string | null {

@@ -770,3 +770,20 @@ a { color: inherit; text-decoration: none; }
   .custom-note { display: none; }
   .chart { margin-top: 10px; }
 }
+
+/* --------------------------- change log --------------------------- */
+.change-list { display: flex; flex-direction: column; }
+.change-row { display: grid; grid-template-columns: 70px 90px minmax(0, 1fr) 70px; gap: 10px; align-items: baseline; padding: 9px 2px; border-top: 1px solid var(--line); font-size: 11.5px; }
+.change-row:first-child { border-top: none; }
+.change-kind { color: var(--lime); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+.change-field { color: var(--muted); font-size: 11px; }
+.change-diff { color: #cfcfcf; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.change-diff s { color: #7c7c82; }
+.change-diff b { color: #f0f0f0; font-weight: 500; }
+.change-time { text-align: right; }
+@media (max-width: 560px) {
+  .change-row { grid-template-columns: 64px minmax(0, 1fr); row-gap: 2px; }
+  .change-field { display: none; }
+  .change-diff { grid-column: 1 / -1; white-space: normal; }
+  .change-time { display: none; }
+}

@@ -1054,6 +1054,14 @@ async function siteDetail(env: Env, site: Site) {
   const hourFrom = Math.floor((now - 30 * DAY) / 3_600_000);
   const dayFrom = Math.floor((now - 30 * DAY) / 86_400_000);
 
+  const changeRows = await all<{
+    kind: string;
+    field: string;
+    ts: number;
+    old_value: string | null;
+    new_value: string | null;
+  }>(env, "SELECT kind, field, ts, old_value, new_value FROM changes WHERE site_id = ? ORDER BY ts DESC LIMIT 40", [site.id]);
+
   const security = await first<{ ts: number; score: number; data: string }>(
     env,
     "SELECT ts, score, data FROM security_snapshots WHERE site_id = ? ORDER BY ts DESC LIMIT 1",
@@ -1152,6 +1160,7 @@ async function siteDetail(env: Env, site: Site) {
     },
     customChecks,
     maintenance: windows,
+    changes: changeRows,
     security: security
       ? { ts: security.ts, score: security.score, report: JSON.parse(security.data || "{}") }
       : null,

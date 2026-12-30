@@ -180,7 +180,7 @@ export function sitesPage(sites) {
 }
 
 export function sitePage(data) {
-  const { site, ssl, seo, incidents, checks, uptime, links, series30 = [], days = [], latest, customChecks = [], maintenance = [], badge, security } = data;
+  const { site, ssl, seo, incidents, checks, uptime, links, series30 = [], days = [], latest, customChecks = [], maintenance = [], badge, security, changes = [] } = data;
   const sec = security?.report;
   const secHeaders = sec?.headers ?? [];
   const secLeaks = (sec?.leaks ?? []).filter((leak) => leak.serious);
@@ -436,6 +436,26 @@ export function sitePage(data) {
         <span>Scanned</span><b>${timeAgo(security.ts)}</b>
       </div>`
           : `<div class="empty">The first security scan runs within the day.</div>`
+      }
+    </section>
+
+    <section class="card card-sites">
+      ${cardHead("Changes", `<span class="ghost-btn">${changes.length} recorded</span>`)}
+      ${
+        changes.length
+          ? `<div class="change-list">${changes
+              .slice(0, 12)
+              .map(
+                (change) => `
+          <div class="change-row">
+            <span class="change-kind">${esc(change.kind)}</span>
+            <span class="change-field">${esc(change.field)}</span>
+            <span class="change-diff"><s>${esc((change.old_value ?? "nothing").slice(0, 80))}</s> → <b>${esc((change.new_value ?? "nothing").slice(0, 80))}</b></span>
+            <span class="change-time muted">${timeAgo(change.ts)}</span>
+          </div>`,
+              )
+              .join("")}</div>`
+          : `<div class="empty">Nothing has changed since monitoring started. The first difference will be recorded here with both values.</div>`
       }
     </section>
 

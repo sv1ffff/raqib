@@ -55,6 +55,11 @@ async function httpPass(env: Env, now: number, settingsFor: SettingsLookup) {
 }
 
 async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promise<void> {
+  const previous = await first<{ detail: string | null }>(
+    env,
+    "SELECT detail FROM checks WHERE site_id = ? AND kind = 'http' ORDER BY ts DESC LIMIT 1",
+    [site.id],
+  );
   const result = await checkHttp(site.url);
   const ts = Date.now();
   const slow = result.ok && result.latency > SLOW_MS;
@@ -72,6 +77,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
     final: result.finalUrl,
     chain: result.chain.slice(0, 6),
     dns: result.dns,
+    fingerprint: result.fingerprint,
   });
 
   await batch(env, [
@@ -108,6 +114,35 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
 
   const settings = await settingsFor(site.user_id);
   const pause = await alertsPaused(env, site.user_id, site.id, ts);
+
+  // What moved since the last check, said in full rather than "something changed".
+  try {
+    const diffs = diffAgainst(previous?.detail ?? null, result);
+    if (diffs.length) {
+      await batch(
+        env,
+        diffs.map((change) => ({
+          sql: "INSERT INTO changes (site_id, kind, field, ts, old_value, new_value) VALUES (?, ?, ?, ?, ?, ?)",
+          params: [site.id, change.kind, change.field, ts, change.from, change.to],
+        })),
+      );
+      const worthTelling = diffs.filter((change) => change.kind !== "content");
+      if (worthTelling.length && !pause.paused) {
+        const lines = worthTelling
+          .slice(0, 5)
+          .map((change) => `${escapeHtml(change.label)}: ${escapeHtml(change.from ?? "nothing")} → ${escapeHtml(change.to ?? "nothing")}`)
+          .join("\n");
+        await deliverAlert(env, settings, {
+          siteId: site.id,
+          incidentId: null,
+          title: `${site.name} changed`,
+          text: `🔵 <b>${escapeHtml(site.name)}</b> changed\n${lines}`,
+        });
+      }
+    }
+  } catch {
+    /* a diff must never break a check */
+  }
 
   if (!result.ok) {
     const existing = await first<Incident>(
@@ -471,6 +506,56 @@ async function customOne(env: Env, check: CustomCheck, settingsFor: SettingsLook
   } else if (result.ok && open) {
     await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [ts, open.id]);
   }
+}
+
+type Diff = { kind: string; field: string; label: string; from: string | null; to: string | null };
+
+type StoredDetail = {
+  fingerprint?: { title?: string | null; description?: string | null; h1?: number; words?: number; hash?: string; headers?: Record<string, string | null> };
+  dns?: { v4?: string[]; v6?: string[] };
+  server?: string | null;
+};
+
+function diffAgainst(rawPrevious: string | null, result: { fingerprint: { title: string | null; description: string | null; h1: number; words: number; hash: string; headers: Record<string, string | null> } | null; dns: { v4: string[]; v6: string[] } | null }): Diff[] {
+  if (!rawPrevious || !result.fingerprint) return [];
+  let previous: StoredDetail;
+  try {
+    previous = JSON.parse(rawPrevious) as StoredDetail;
+  } catch {
+    return [];
+  }
+  const before = previous.fingerprint;
+  if (!before) return [];
+  const now = result.fingerprint;
+  const diffs: Diff[] = [];
+
+  const add = (kind: string, field: string, label: string, from: unknown, to: unknown) => {
+    const a = from === undefined || from === null ? null : String(from);
+    const b = to === undefined || to === null ? null : String(to);
+    if (a === b) return;
+    diffs.push({ kind, field, label, from: a, to: b });
+  };
+
+  add("content", "title", "Title", before.title ?? null, now.title ?? null);
+  add("content", "description", "Description", before.description ?? null, now.description ?? null);
+  if (before.hash && before.hash !== now.hash && (before.title ?? null) === (now.title ?? null)) {
+    add("content", "body", "Page text", `${before.words ?? 0} words`, `${now.words ?? 0} words`);
+  }
+
+  for (const [name, value] of Object.entries(now.headers ?? {})) {
+    const beforeValue = before.headers?.[name] ?? null;
+    if (["cache-control", "cf-cache-status"].includes(name)) continue;
+    add(name === "server" ? "server" : "headers", name, name, beforeValue, value ?? null);
+  }
+
+  const beforeV4 = (previous.dns?.v4 ?? []).slice().sort().join(", ");
+  const nowV4 = (result.dns?.v4 ?? []).slice().sort().join(", ");
+  add("dns", "a", "A record", beforeV4 || null, nowV4 || null);
+  const beforeV6 = (previous.dns?.v6 ?? []).slice().sort().join(", ");
+  const nowV6 = (result.dns?.v6 ?? []).slice().sort().join(", ");
+  add("dns", "aaaa", "AAAA record", beforeV6 || null, nowV6 || null);
+
+  return diffs;
 }
 
 /** Runs a list of async jobs with a fixed number in flight. */
