@@ -79,7 +79,9 @@ None of this is served by the app. It is the source artwork for the repo, the bo
 | `og-a.png`, `og-b.png` | Two link-preview directions; **A is the one that shipped**, `web/og.png` | `scripts/make-og.py` |
 | `bot-avatar-a.png`, `bot-avatar-b.png` | First two bot-avatar directions. **Rejected, not used anywhere** | `scripts/make-bot-avatar.py` |
 | `bot-pulse.png`, `bot-face.png`, `bot-status.png` | Current bot-avatar candidates, 512x512. **None chosen yet**, so the Telegram bot still has its old picture | `scripts/make-bot-avatar.py` |
-| `ig-story.png`, `ig-post.png` | Instagram story (1080x1920) and feed post (1080x1080) announcing the site | `scripts/make-social.py` |
+| `ig-story-nourl.png` | Instagram story (1080x1920) **as it will be posted**: no URL, because the link goes in the caption | `scripts/make-social.py` |
+| `ig-story.png` | The same story with the URL printed on it. Superseded, kept in case the caption changes | `scripts/make-social.py` |
+| `ig-post.png` | Instagram feed post (1080x1080), carries the URL | `scripts/make-social.py` |
 
 `scripts/make-bot-avatar.py` writes all five avatar files at once, so running it again overwrites both the rejected directions and the current candidates.
 
