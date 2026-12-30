@@ -65,6 +65,8 @@ export const api = {
   pauseAlerts: (body) => req("/api/maintenance", { method: "POST", body: JSON.stringify(body) }),
   resumeAlerts: (id) => req(`/api/maintenance/${id}`, { method: "DELETE" }),
   alerts: (limit = 60) => req(`/api/alerts?limit=${limit}`),
+  whatsNew: () => req("/api/whats-new"),
+  dismissWhatsNew: (version) => req("/api/whats-new/dismiss", { method: "POST", body: JSON.stringify({ version }) }),
   markAlertsRead: () => req("/api/alerts/read", { method: "POST" }),
   settings: () => req("/api/settings"),
   saveSettings: (body) => req("/api/settings", { method: "PATCH", body: JSON.stringify(body) }),

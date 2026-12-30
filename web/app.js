@@ -141,6 +141,8 @@ async function route() {
       return navigate("/", true);
     }
 
+    maybeShowWhatsNew();
+
     if (path === "/" || path === "") {
       await renderPage("/", () => api.overview(), (data) => {
         root.innerHTML = shell("overview", overviewPage(data), me.user);
@@ -668,4 +670,35 @@ function pauseAlertsDialog(site, activeWindow) {
       });
     },
   );
+}
+
+let whatsNewChecked = false;
+
+/** Once per page load, once per release, and never for someone who joined after it. */
+async function maybeShowWhatsNew() {
+  if (whatsNewChecked) return;
+  whatsNewChecked = true;
+  try {
+    const data = await api.whatsNew();
+    const release = data?.release;
+    if (!release) return;
+    openDialog(
+      `<div class="dialog-body">
+        <h3>What is new in ${esc(release.version)}</h3>
+        <p class="muted">${esc(release.title)}</p>
+        <ul class="release-list">${release.items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>
+        <div class="row-actions"><button class="chip chip-action" id="dismiss-whats-new">Got it</button></div>
+      </div>`,
+      (dialog) => {
+        const dismiss = () => api.dismissWhatsNew(release.version).catch(() => {});
+        dialog.querySelector("#dismiss-whats-new").addEventListener("click", () => {
+          dismiss();
+          dialog.close();
+        });
+        dialog.addEventListener("close", dismiss);
+      },
+    );
+  } catch {
+    /* never let a changelog break the app */
+  }
 }

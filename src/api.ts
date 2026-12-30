@@ -13,6 +13,7 @@ import {
   verifyLogin,
 } from "./auth";
 import { deliverAlert, getSettings, randomId, sendTelegram } from "./alerts";
+import { CURRENT_RELEASE, releaseForMember } from "./releases";
 import { checkHttp, hostOf } from "./checks";
 import {
   FREE_SITE_LIMIT,
@@ -404,6 +405,31 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     }
 
     if (!user) return bad("unauthorized", 401);
+
+    /* ----------------------------- what is new ---------------------------- */
+    if (path === "/api/whats-new" && method === "GET") {
+      // Read the flag from the row: the session user object is a narrow projection.
+      const row = await first<{ created_at: number; seen_version: string | null }>(
+        env,
+        "SELECT created_at, seen_version FROM users WHERE id = ?",
+        [user.id],
+      );
+      const seen = row?.seen_version ?? null;
+      const release = releaseForMember(seen, row?.created_at ?? 0);
+      // A member who joined after the release is recorded as having seen it, so
+      // it can never surface later and cannot misfire twice.
+      if (!release && seen !== CURRENT_RELEASE.version) {
+        await run(env, "UPDATE users SET seen_version = ? WHERE id = ?", [CURRENT_RELEASE.version, user.id]);
+      }
+      return json({ release, version: CURRENT_RELEASE.version });
+    }
+
+    if (path === "/api/whats-new/dismiss" && method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { version?: string };
+      const version = String(body.version ?? CURRENT_RELEASE.version);
+      await run(env, "UPDATE users SET seen_version = ? WHERE id = ?", [version, user.id]);
+      return json({ ok: true, version });
+    }
 
     /* ------------------------------ overview ------------------------------ */
     if (path === "/api/overview" && method === "GET") {

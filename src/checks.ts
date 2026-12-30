@@ -31,6 +31,8 @@ export type Fingerprint = {
   h1: number;
   words: number;
   hash: string;
+  /** A handful of phrases from the visible text, used to measure how much of the page was replaced. */
+  samples: string[];
   headers: Record<string, string | null>;
 };
 
@@ -216,7 +218,21 @@ function fingerprintOf(html: string, headers: Headers): Fingerprint {
   const words = text ? text.split(" ").length : 0;
   const headerMap: Record<string, string | null> = {};
   for (const name of FINGERPRINT_HEADERS) headerMap[name] = headers.get(name);
-  return { title, description, h1, words, hash: hashText(text), headers: headerMap };
+  return { title, description, h1, words, hash: hashText(text), samples: samplePhrases(text), headers: headerMap };
+}
+
+/** Twelve evenly spaced five-word phrases: enough to tell a rewrite from an edit. */
+function samplePhrases(text: string): string[] {
+  const words = text.split(" ").filter(Boolean);
+  if (words.length < 30) return [];
+  const count = 12;
+  const step = Math.floor(words.length / count);
+  const out: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const start = Math.min(words.length - 5, i * step);
+    out.push(words.slice(start, start + 5).join(" ").toLowerCase());
+  }
+  return out;
 }
 
 /** Small, stable, non-cryptographic: this only has to notice that text moved. */

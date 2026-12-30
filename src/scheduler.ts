@@ -126,7 +126,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
           params: [site.id, change.kind, change.field, ts, change.from, change.to],
         })),
       );
-      const worthTelling = diffs.filter((change) => change.kind !== "content");
+      const worthTelling = diffs.filter((change) => change.kind !== "content" || change.alert === true);
       if (worthTelling.length && !pause.paused) {
         const lines = worthTelling
           .slice(0, 5)
@@ -508,15 +508,23 @@ async function customOne(env: Env, check: CustomCheck, settingsFor: SettingsLook
   }
 }
 
-type Diff = { kind: string; field: string; label: string; from: string | null; to: string | null };
+type Diff = { kind: string; field: string; label: string; from: string | null; to: string | null; alert?: boolean };
 
 type StoredDetail = {
-  fingerprint?: { title?: string | null; description?: string | null; h1?: number; words?: number; hash?: string; headers?: Record<string, string | null> };
+  fingerprint?: {
+    title?: string | null;
+    description?: string | null;
+    h1?: number;
+    words?: number;
+    hash?: string;
+    samples?: string[];
+    headers?: Record<string, string | null>;
+  };
   dns?: { v4?: string[]; v6?: string[] };
   server?: string | null;
 };
 
-function diffAgainst(rawPrevious: string | null, result: { fingerprint: { title: string | null; description: string | null; h1: number; words: number; hash: string; headers: Record<string, string | null> } | null; dns: { v4: string[]; v6: string[] } | null }): Diff[] {
+function diffAgainst(rawPrevious: string | null, result: { fingerprint: { title: string | null; description: string | null; h1: number; words: number; hash: string; samples: string[]; headers: Record<string, string | null> } | null; dns: { v4: string[]; v6: string[] } | null }): Diff[] {
   if (!rawPrevious || !result.fingerprint) return [];
   let previous: StoredDetail;
   try {
@@ -539,7 +547,22 @@ function diffAgainst(rawPrevious: string | null, result: { fingerprint: { title:
   add("content", "title", "Title", before.title ?? null, now.title ?? null);
   add("content", "description", "Description", before.description ?? null, now.description ?? null);
   if (before.hash && before.hash !== now.hash && (before.title ?? null) === (now.title ?? null)) {
-    add("content", "body", "Page text", `${before.words ?? 0} words`, `${now.words ?? 0} words`);
+    // How much of the page is new? Small edits stay in the log; a page whose
+    // text was mostly replaced is how defacement looks, so that one alerts.
+    const beforeSamples = before.samples ?? [];
+    const nowSamples = now.samples ?? [];
+    const shared = nowSamples.filter((phrase) => beforeSamples.includes(phrase)).length;
+    const overlap = beforeSamples.length && nowSamples.length ? shared / Math.min(beforeSamples.length, nowSamples.length) : 1;
+    const replaced = Math.round((1 - overlap) * 100);
+    const diff: Diff = {
+      kind: "content",
+      field: "body",
+      label: replaced >= 50 ? "Page text replaced" : "Page text",
+      from: `${before.words ?? 0} words`,
+      to: `${now.words ?? 0} words${replaced > 0 ? ` (${replaced}% of the page replaced)` : ""}`,
+      alert: replaced >= 50,
+    };
+    diffs.push(diff);
   }
 
   for (const [name, value] of Object.entries(now.headers ?? {})) {
