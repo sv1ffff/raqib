@@ -159,7 +159,7 @@ async function route() {
     if (siteMatch) {
       await renderPage(path, () => api.site(siteMatch[1]), (data) => {
         root.innerHTML = shell("sites", sitePage(data), me.user);
-        wireSite(data.site);
+        wireSite(data);
       });
       return;
     }
@@ -428,8 +428,61 @@ function wireSites() {
   document.getElementById("add-site-rail")?.addEventListener("click", addSiteDialog);
 }
 
-function wireSite(site) {
+function wireSite(data) {
+  const site = data.site;
+  const activeWindow = (data.maintenance ?? []).find((row) => row.ends_at > Date.now());
   document.getElementById("add-site-rail")?.addEventListener("click", addSiteDialog);
+  document.getElementById("pause-alerts")?.addEventListener("click", () => pauseAlertsDialog(site, activeWindow));
+  document.getElementById("add-custom-check")?.addEventListener("click", () => {
+    const form = document.getElementById("custom-check-form");
+    if (form) form.hidden = !form.hidden;
+  });
+  document.getElementById("custom-check-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const fields = new FormData(form);
+    try {
+      await api.addCustomCheck(site.id, {
+        name: fieldValue(fields, "name"),
+        kind: fieldValue(fields, "kind"),
+        url: fieldValue(fields, "url"),
+        expect: fieldValue(fields, "expect"),
+        interval_minutes: Number(fieldValue(fields, "interval_minutes") || 5),
+      });
+      form.reset();
+      form.hidden = true;
+      route();
+    } catch (error) {
+      alert(error.message);
+    }
+  });
+  document.querySelectorAll("[data-run-check]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      await api.runCustomCheck(site.id, button.dataset.runCheck).catch(() => {});
+      setTimeout(() => route(), 1500);
+    });
+  });
+  document.querySelectorAll("[data-delete-check]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!confirm("Delete this check?")) return;
+      await api.deleteCustomCheck(site.id, button.dataset.deleteCheck).catch(() => {});
+      route();
+    });
+  });
+  document.getElementById("copy-badge")?.addEventListener("click", async (event) => {
+    const input = document.querySelector(".badge-input");
+    if (!input) return;
+    try {
+      await navigator.clipboard.writeText(input.value);
+      event.currentTarget.textContent = "Copied";
+      setTimeout(() => {
+        event.currentTarget.textContent = "Copy";
+      }, 1600);
+    } catch {
+      input.select();
+    }
+  });
   document.getElementById("check-now")?.addEventListener("click", async (event) => {
     const button = event.currentTarget;
     button.disabled = true;
@@ -577,3 +630,42 @@ document.addEventListener("click", (event) => {
 
 /* Anything that changes data on the server invalidates what we remember. */
 onMutation(clearPageCache);
+
+function fieldValue(fields, key) {
+  const value = fields.get(key);
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function pauseAlertsDialog(site, activeWindow) {
+  openDialog(
+    `<div class="dialog-body">
+      <h3>Pause alerts</h3>
+      <p class="muted">Checks keep running and keep being recorded. Only the alerts stop, and they come back on their own when the window ends.</p>
+      <div class="row-actions">
+        <button class="chip chip-action" data-minutes="30">30 minutes</button>
+        <button class="chip chip-action" data-minutes="120">2 hours</button>
+        <button class="chip chip-action" data-minutes="1440">1 day</button>
+        <button class="chip" data-minutes="0">Every site, 1 hour</button>
+        ${activeWindow ? `<button class="chip" id="resume-alerts">Resume now</button>` : ""}
+        <button class="chip" data-close>Cancel</button>
+      </div>
+    </div>`,
+    (dialog) => {
+      dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+      dialog.querySelectorAll("[data-minutes]").forEach((button) => {
+        button.addEventListener("click", async () => {
+          const minutes = Number(button.dataset.minutes);
+          const everything = minutes === 0;
+          await api.pauseAlerts({ siteId: everything ? null : site.id, minutes: everything ? 60 : minutes });
+          dialog.close();
+          route();
+        });
+      });
+      dialog.querySelector("#resume-alerts")?.addEventListener("click", async () => {
+        await api.resumeAlerts(activeWindow.id);
+        dialog.close();
+        route();
+      });
+    },
+  );
+}

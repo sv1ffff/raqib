@@ -212,3 +212,71 @@ export function statusPill(status) {
   const label = { up: "Up", slow: "Slow", down: "Down", unknown: "New", paused: "Paused" }[status] ?? status;
   return `<span class="pill pill-${status}"><i></i>${label}</span>`;
 }
+
+/* A real line chart: the shape of the last thirty days, with the axis of time
+   under it. The sparkline answers "what happened in the last day"; this one
+   answers "is it getting worse". */
+export function lineChart(points, { width = 720, height = 190 } = {}) {
+  const data = (points ?? []).filter((point) => Number.isFinite(point.v));
+  if (data.length < 2) {
+    return `<div class="chart-empty">Collecting history — the chart fills in as checks run.</div>`;
+  }
+  const padLeft = 34;
+  const padRight = 10;
+  const padTop = 12;
+  const padBottom = 26;
+  const values = data.map((point) => point.v);
+  const max = Math.max(...values);
+  const min = Math.min(...values);
+  const span = Math.max(1, max - min);
+  const plotW = width - padLeft - padRight;
+  const plotH = height - padTop - padBottom;
+  const x = (index) => padLeft + (index / (data.length - 1)) * plotW;
+  const y = (value) => padTop + (1 - (value - min) / span) * plotH;
+  const line = data.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)} ${y(point.v).toFixed(1)}`).join(" ");
+  const area = `${line} L${x(data.length - 1).toFixed(1)} ${padTop + plotH} L${padLeft} ${padTop + plotH} Z`;
+  const ticks = [max, Math.round((max + min) / 2), min];
+  const label = (ts) => {
+    const date = new Date(ts);
+    return `${String(date.getDate()).padStart(2, "0")}/${String(date.getMonth() + 1).padStart(2, "0")}`;
+  };
+  const stops = [0, Math.floor((data.length - 1) / 2), data.length - 1];
+  return `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Response time over the last thirty days">
+  <defs><linearGradient id="chartfill" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#c6f24e" stop-opacity="0.28"/>
+    <stop offset="100%" stop-color="#c6f24e" stop-opacity="0"/>
+  </linearGradient></defs>
+  ${ticks
+    .map(
+      (tick) =>
+        `<line x1="${padLeft}" x2="${width - padRight}" y1="${y(tick).toFixed(1)}" y2="${y(tick).toFixed(1)}" stroke="#ffffff12" stroke-width="1"/>
+         <text x="${padLeft - 6}" y="${(y(tick) + 4).toFixed(1)}" text-anchor="end" class="chart-tick">${Math.round(tick)}</text>`,
+    )
+    .join("")}
+  <path d="${area}" fill="url(#chartfill)"/>
+  <path d="${line}" fill="none" stroke="#c6f24e" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  ${stops
+    .map(
+      (index) =>
+        `<text x="${x(index).toFixed(1)}" y="${height - 8}" text-anchor="${index === 0 ? "start" : index === data.length - 1 ? "end" : "middle"}" class="chart-tick">${label(data[index].t)}</text>`,
+    )
+    .join("")}
+</svg>`;
+}
+
+/* Thirty days as thirty marks: one glance at the days that were not perfect. */
+export function uptimeStrip(days, { label = "30 days" } = {}) {
+  const list = (days ?? []).slice(-30);
+  if (!list.length) return `<div class="chart-empty">No daily history yet.</div>`;
+  return `<div class="uptime-strip" role="img" aria-label="Daily uptime for the last ${list.length} days">
+    ${list
+      .map((day) => {
+        const value = day.uptime;
+        const tone = value === null ? "none" : value >= 99.5 ? "good" : value >= 98 ? "warn" : "bad";
+        const date = new Date(day.day * 86_400_000).toISOString().slice(0, 10);
+        return `<i class="strip-bar strip-${tone}" title="${date}: ${value === null ? "no checks" : value.toFixed(1) + "%"}"></i>`;
+      })
+      .join("")}
+    <span class="strip-label">${esc(label)}</span>
+  </div>`;
+}

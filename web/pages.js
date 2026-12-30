@@ -14,6 +14,8 @@ import {
   timeAgo,
   timeline,
   kindColor,
+  lineChart,
+  uptimeStrip,
 } from "./ui.js";
 
 const dotsMenu = `<span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>`;
@@ -23,8 +25,8 @@ function cardHead(title, extra = "") {
 }
 
 export function overviewPage(data) {
-  const { stats, sparkline: spark, dots, bars: barItems, timeline: incidents, sites, alerts } = data;
-  const uptimeValue = stats.uptime === null ? "—" : pct(stats.uptime);
+  const { stats, dots, bars: barItems, timeline: incidents, sites, alerts, series30 = [] } = data;
+  const uptimeValue = stats.uptime30 === null ? "—" : pct(stats.uptime30);
   const upShare = stats.sites ? Math.round((stats.up / stats.sites) * 100) : 0;
   const issueShare = stats.sites ? Math.round(((stats.slow + stats.down) / stats.sites) * 100) : 0;
 
@@ -32,7 +34,7 @@ export function overviewPage(data) {
   <div class="page-head">
     <h1>Raqib</h1>
     <div class="head-controls">
-      <span class="chip">Last 24h</span>
+      <span class="chip">Last 30 days</span>
       <span class="chip">Sites: ${stats.sites}</span>
       <button class="round-btn" id="refresh-btn" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.7-5.7L20 8.5V4m0 0h-4.5M20 12a8 8 0 0 1-13.7 5.7L4 15.5V20m0 0h4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
@@ -42,18 +44,18 @@ export function overviewPage(data) {
 
   <div class="grid">
     <section class="card card-uptime">
-      ${cardHead("Uptime")}
+      ${cardHead("Uptime", `<span class="ghost-btn">${stats.checks30 ?? 0} checks / 30d</span>`)}
       <div class="metrics">
         <div class="metric">
           <span class="metric-value">${uptimeValue}</span>
-          <span class="metric-label"><i class="tri tri-up"></i>All sites</span>
+          <span class="metric-label"><i class="tri tri-up"></i>30 days, all sites</span>
         </div>
         <div class="metric">
           <span class="metric-value accent-orange">${stats.latency === null ? "—" : ms(stats.latency)}</span>
-          <span class="metric-label"><i class="tri tri-down"></i>Avg response</span>
+          <span class="metric-label"><i class="tri tri-down"></i>Avg response 24h</span>
         </div>
       </div>
-      ${sparkline(spark)}
+      ${lineChart(series30, { height: 200 })}
     </section>
 
     <section class="card card-status">
@@ -107,6 +109,7 @@ export function overviewPage(data) {
             </span>
             ${site.enabled ? statusPill(site.status) : `<span class="pill pill-paused"><i></i>Paused</span>`}
             <span class="site-meta">${ms(site.latency)}</span>
+            <span class="site-meta">${site.uptime30 === null ? "—" : pct(site.uptime30)}<span class="muted"> 30d</span></span>
             <span class="site-meta">${site.ssl_days === null ? "SSL —" : `SSL ${site.ssl_days}d`}</span>
             <span class="site-meta muted">${timeAgo(site.last_http_at)}</span>
           </a>`,
@@ -177,7 +180,13 @@ export function sitesPage(sites) {
 }
 
 export function sitePage(data) {
-  const { site, ssl, seo, incidents, checks, latency, uptime, links } = data;
+  const { site, ssl, seo, incidents, checks, uptime, links, series30 = [], days = [], latest, customChecks = [], maintenance = [], badge } = data;
+  const uptimeOf = (window) => (window && window.uptime !== null && window.uptime !== undefined ? pct(window.uptime) : "—");
+  // Show the widest window that actually has checks in it, and say which one it is.
+  const best = uptime.d30 ?? uptime.d7 ?? uptime.d1 ?? null;
+  const bestLabel = uptime.d30 ? "Last 30 days" : uptime.d7 ? "Last 7 days" : uptime.d1 ? "Last 24 hours" : "No checks yet";
+  const activeWindow = (maintenance ?? []).find((row) => row.ends_at > Date.now());
+  const badgeUrl = `${location.origin}${badge?.path ?? ""}`;
   const sslDays = ssl?.not_after ? Math.floor((ssl.not_after - Date.now()) / 86_400_000) : null;
   const seoCurrent = seo?.current;
   const seoDelta = seoCurrent && seo.previous ? seoCurrent.score - seo.previous.score : null;
@@ -205,29 +214,32 @@ export function sitePage(data) {
     <div class="head-controls">
       <a class="chip" href="${esc(site.url)}" target="_blank" rel="noreferrer">${esc(hostOf(site.url))}</a>
       <button class="chip chip-action" id="check-now">Check now</button>
+      <button class="chip chip-action" id="pause-alerts">${activeWindow ? "Alerts paused" : "Pause alerts"}</button>
       <button class="round-btn" id="site-menu" title="Site settings">${dotsMenu}</button>
     </div>
   </div>
 
   <div class="grid">
     <section class="card card-uptime">
-      ${cardHead("Uptime")}
+      ${cardHead("Uptime", activeWindow ? `<span class="ghost-btn">paused until ${clockTime(activeWindow.ends_at)}</span>` : "")}
       <div class="metrics">
         <div class="metric">
-          <span class="metric-value">${uptime.d1 === null ? "—" : pct(uptime.d1)}</span>
-          <span class="metric-label"><i class="tri tri-up"></i>Last 24h</span>
+          <span class="metric-value">${uptimeOf(best)}</span>
+          <span class="metric-label"><i class="tri tri-up"></i>${bestLabel}</span>
         </div>
         <div class="metric">
           <span class="metric-value accent-orange">${site.last_latency_ms === null ? "—" : ms(site.last_latency_ms)}</span>
-          <span class="metric-label"><i class="tri tri-down"></i>Response</span>
+          <span class="metric-label"><i class="tri tri-down"></i>Response (TTFB)</span>
         </div>
       </div>
       <div class="stat-strip">
-        <span><b>7d</b> ${uptime.d7 === null ? "—" : pct(uptime.d7)}</span>
-        <span><b>30d</b> ${uptime.d30 === null ? "—" : pct(uptime.d30)}</span>
+        <span><b>24h</b> ${uptimeOf(uptime.d1)}</span>
+        <span><b>7d</b> ${uptimeOf(uptime.d7)}</span>
+        <span><b>checks 30d</b> ${uptime.d30?.checks ?? 0}</span>
         <span><b>HTTP</b> ${site.last_status_code ?? "—"}</span>
       </div>
-      ${sparkline(latency.slice(-48), { height: 110 })}
+      ${lineChart(series30, { height: 180 })}
+      ${uptimeStrip(days)}
     </section>
 
     <section class="card card-status">
@@ -323,6 +335,81 @@ export function sitePage(data) {
               .join("")}</div>`
           : `<div class="empty">No broken links found in the last crawl.</div>`
       }
+    </section>
+
+    <section class="card card-sites">
+      ${cardHead("Delivery", `<span class="ghost-btn">last check</span>`)}
+      ${
+        latest
+          ? `<div class="kv">
+        <span>TTFB</span><b>${latest.ttfb === null || latest.ttfb === undefined ? "—" : ms(latest.ttfb)}</b>
+        <span>Total</span><b>${latest.total === undefined ? "—" : ms(latest.total)}</b>
+        <span>Page weight</span><b>${latest.bytes ? `${Math.round(Number(latest.bytes) / 1024)} KB${latest.truncated ? "+" : ""}` : "—"}</b>
+        <span>DNS</span><b>${latest.dns?.ms === null || latest.dns?.ms === undefined ? "—" : ms(latest.dns.ms)}</b>
+        <span>IPv6</span><b>${latest.dns ? (latest.dns.v6 && latest.dns.v6.length ? latest.dns.v6[0] : "no AAAA record") : "—"}</b>
+        <span>IPv4</span><b>${latest.dns?.v4?.length ? latest.dns.v4.slice(0, 2).join(", ") : "—"}</b>
+        <span>Redirects</span><b>${latest.chain && latest.chain.length > 1 ? `${latest.chain.length - 1} hop${latest.chain.length > 2 ? "s" : ""}` : "none"}</b>
+        <span>Content</span><b>${esc(String(latest.type ?? "—").split(";")[0])}</b>
+      </div>
+      ${
+        latest.chain && latest.chain.length > 1
+          ? `<div class="link-list">${latest.chain
+              .map(
+                (hop) =>
+                  `<div class="link-row"><span class="check-code">${hop.status}</span><span class="link-url">${esc(hop.url)}</span><span class="muted">${hop.ms} ms</span></div>`,
+              )
+              .join("")}</div>`
+          : ""
+      }`
+          : `<div class="empty">The next check fills this in.</div>`
+      }
+    </section>
+
+    <section class="card card-sites">
+      ${cardHead("Custom checks", `<button class="ghost-btn" id="add-custom-check">+ Add check</button>`)}
+      <div class="custom-list">
+        ${
+          customChecks.length
+            ? customChecks
+                .map(
+                  (check) => `
+          <div class="custom-row">
+            <span class="check-dot ${check.last_ok === null ? "idle" : check.last_ok ? "ok" : "fail"}"></span>
+            <span class="custom-main">
+              <strong>${esc(check.name)}</strong>
+              <span>${esc(check.kind)} · ${esc(check.expect || check.url)}</span>
+            </span>
+            <span class="custom-note muted">${esc(check.last_note || "not run yet")}</span>
+            <button class="icon-btn" data-run-check="${esc(check.id)}" title="Run now">↻</button>
+            <button class="icon-btn" data-delete-check="${esc(check.id)}" title="Delete">×</button>
+          </div>`,
+                )
+                .join("")
+            : `<div class="empty">No custom checks yet. A phrase that must appear, a JSON endpoint, or a redirect that must land somewhere.</div>`
+        }
+      </div>
+      <form class="check-form" id="custom-check-form" hidden>
+        <input name="name" placeholder="Name (e.g. pricing page shows €)" maxlength="60" />
+        <select name="kind">
+          <option value="contains">Page contains</option>
+          <option value="json">JSON endpoint</option>
+          <option value="redirect">Redirect lands on</option>
+        </select>
+        <input name="url" placeholder="https://example.com/path" required />
+        <input name="expect" placeholder="text, JSON fragment, or final URL" />
+        <input name="interval_minutes" type="number" min="1" max="1440" value="5" />
+        <button class="chip chip-action" type="submit">Add</button>
+      </form>
+    </section>
+
+    <section class="card card-sites">
+      ${cardHead("Badge", `<span class="ghost-btn">embed anywhere</span>`)}
+      <div class="badge-box">
+        <img src="${esc(badge?.path ?? "")}" alt="raqib badge for ${esc(site.name)}" height="20" />
+        <input class="badge-input" readonly value="${esc(badgeUrl)}" />
+        <button class="chip chip-action" id="copy-badge">Copy</button>
+      </div>
+      <p class="muted badge-note">Markdown: <code>![raqib](${esc(badgeUrl)})</code></p>
     </section>
 
     <section class="card card-alerts">
