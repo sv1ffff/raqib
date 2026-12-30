@@ -39,6 +39,10 @@ export type User = {
   role: string;
   failed_attempts: number;
   locked_until: number | null;
+  verified: number;
+  plan: string;
+  site_limit: number;
+  created_at: number;
 };
 
 export async function userCount(env: Env): Promise<number> {
@@ -46,15 +50,36 @@ export async function userCount(env: Env): Promise<number> {
   return row?.n ?? 0;
 }
 
-export async function createUser(env: Env, email: string, password: string): Promise<string> {
+export async function createUser(
+  env: Env,
+  email: string,
+  password: string,
+  options: {
+    verified?: boolean;
+    siteLimit?: number;
+    signupIp?: string | null;
+    role?: string;
+  } = {},
+): Promise<string> {
   const salt = randomHex(16);
   const hash = await pbkdf2(password, salt, ITERATIONS);
   const id = "usr_" + randomHex(8);
   const now = Date.now();
   await run(
     env,
-    "INSERT INTO users (id, email, password_hash, salt, iterations, role, created_at) VALUES (?, ?, ?, ?, ?, 'owner', ?)",
-    [id, email.toLowerCase(), hash, salt, ITERATIONS, now],
+    "INSERT INTO users (id, email, password_hash, salt, iterations, role, created_at, verified, plan, site_limit, signup_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'free', ?, ?)",
+    [
+      id,
+      email.toLowerCase(),
+      hash,
+      salt,
+      ITERATIONS,
+      options.role ?? "member",
+      now,
+      options.verified === false ? 0 : 1,
+      options.siteLimit ?? 3,
+      options.signupIp ?? null,
+    ],
   );
   await run(
     env,
@@ -68,7 +93,7 @@ export async function verifyLogin(
   env: Env,
   email: string,
   password: string,
-): Promise<{ ok: true; userId: string } | { ok: false; reason: string }> {
+): Promise<{ ok: true; userId: string; user: User } | { ok: false; reason: string; userId?: string }> {
   const user = await first<User>(env, "SELECT * FROM users WHERE email = ?", [
     email.toLowerCase(),
   ]);
@@ -92,7 +117,7 @@ export async function verifyLogin(
     now,
     user.id,
   ]);
-  return { ok: true, userId: user.id };
+  return { ok: true, userId: user.id, user };
 }
 
 export async function createSession(env: Env, userId: string, ua: string | null): Promise<string> {
@@ -113,11 +138,18 @@ export async function destroySession(env: Env, sessionId: string): Promise<void>
 export async function sessionUser(
   env: Env,
   sessionId: string | null,
-): Promise<{ id: string; email: string } | null> {
+): Promise<{ id: string; email: string; verified: number; plan: string; site_limit: number } | null> {
   if (!sessionId) return null;
-  const row = await first<{ id: string; email: string; expires_at: number }>(
+  const row = await first<{
+    id: string;
+    email: string;
+    verified: number;
+    plan: string;
+    site_limit: number;
+    expires_at: number;
+  }>(
     env,
-    "SELECT u.id AS id, u.email AS email, s.expires_at AS expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
+    "SELECT u.id AS id, u.email AS email, u.verified AS verified, u.plan AS plan, u.site_limit AS site_limit, s.expires_at AS expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
     [sessionId],
   );
   if (!row) return null;
@@ -125,7 +157,13 @@ export async function sessionUser(
     await destroySession(env, sessionId);
     return null;
   }
-  return { id: row.id, email: row.email };
+  return {
+    id: row.id,
+    email: row.email,
+    verified: row.verified ?? 1,
+    plan: row.plan ?? "free",
+    site_limit: row.site_limit ?? 3,
+  };
 }
 
 export function readCookie(request: Request, name: string): string | null {

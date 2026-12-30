@@ -13,6 +13,17 @@ import {
 } from "./auth";
 import { deliverAlert, getSettings, randomId, sendTelegram } from "./alerts";
 import { checkHttp, hostOf } from "./checks";
+import {
+  FREE_SITE_LIMIT,
+  UPGRADE_URL,
+  clientIp,
+  hashCode,
+  metaValue,
+  newCode,
+  rateLimit,
+  sendCode,
+  verifyTurnstile,
+} from "./signup";
 import { runScheduler } from "./scheduler";
 import type { Env, Site } from "./types";
 
@@ -33,7 +44,15 @@ function bad(message: string, status = 400): Response {
   return json({ error: message }, { status });
 }
 
-type Ctx = { env: Env; request: Request; url: URL; user: { id: string; email: string } | null };
+type SessionUser = {
+  id: string;
+  email: string;
+  verified: number;
+  plan: string;
+  site_limit: number;
+};
+
+type Ctx = { env: Env; request: Request; url: URL; user: SessionUser | null };
 
 export async function handleApi(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
@@ -60,7 +79,7 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       if (email !== ownerEmail) return bad("this instance belongs to another owner", 403);
       if (env.SETUP_TOKEN && body.token !== env.SETUP_TOKEN) return bad("invalid setup token", 403);
       if (!body.password || body.password.length < 8) return bad("password must be at least 8 characters");
-      const userId = await createUser(env, email, body.password);
+      const userId = await createUser(env, email, body.password, { verified: true, siteLimit: 100, role: "owner" });
       // first owner adopts anything already monitored (a reset keeps the sites)
       await batch(env, [
         { sql: "UPDATE sites SET user_id = ?", params: [userId] },
@@ -73,9 +92,25 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     if (path === "/api/login" && method === "POST") {
       const body = (await request.json()) as { email?: string; password?: string };
       if (!body.email || !body.password) return bad("email and password required");
+      const ip = clientIp(request);
+      if (ip && !(await rateLimit(env, `login:ip:${ip}`, 30, 900_000))) {
+        return bad("too many sign-in attempts, wait a few minutes", 429);
+      }
       const result = await verifyLogin(env, body.email, body.password);
       if (!result.ok) {
         return bad(result.reason === "locked" ? "too many attempts, try again in 15 minutes" : "wrong email or password", 401);
+      }
+      if (!result.user.verified) {
+        if (await rateLimit(env, `code:email:${result.user.email}`, 3, 15 * 60_000)) {
+          const code = newCode();
+          await run(
+            env,
+            "INSERT INTO email_codes (id, user_id, email, code_hash, purpose, expires_at, created_at) VALUES (?, ?, ?, ?, 'signup', ?, ?)",
+            [randomId("cod_"), result.user.id, result.user.email, await hashCode(code, result.user.id), Date.now() + 15 * 60_000, Date.now()],
+          );
+          await sendCode(env, result.user.email, code);
+        }
+        return json({ needsVerification: true, email: result.user.email }, { status: 202 });
       }
       const sid = await createSession(env, result.userId, request.headers.get("user-agent"));
       ctx.waitUntil(purgeExpiredSessions(env));
@@ -85,6 +120,15 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     if (path === "/api/logout" && method === "POST") {
       if (sessionId) await destroySession(env, sessionId);
       return json({ ok: true }, { headers: { "set-cookie": clearCookie() } });
+    }
+
+    if (path === "/api/admin/exec" && method === "POST") {
+      const presentedExec = request.headers.get("x-setup-token") ?? url.searchParams.get("t");
+      if (!env.SETUP_TOKEN || presentedExec !== env.SETUP_TOKEN) return bad("forbidden", 403);
+      const payload = (await request.json()) as { statements?: { sql: string; params?: unknown[] }[] };
+      if (!Array.isArray(payload.statements)) return bad("statements required");
+      await batch(env, payload.statements);
+      return json({ ok: true, count: payload.statements.length });
     }
 
     if (path === "/api/admin/state" && method === "GET") {
@@ -119,6 +163,151 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       }
     }
 
+    if (path === "/api/config" && method === "GET") {
+      return json({
+        turnstileSiteKey: (await metaValue(env, "turnstile_site_key")) ?? null,
+        upgradeUrl: UPGRADE_URL,
+        freeSiteLimit: FREE_SITE_LIMIT,
+      });
+    }
+
+    if (path === "/api/signup" && method === "POST") {
+      const ip = clientIp(request);
+      const body = (await request.json().catch(() => ({}))) as {
+        email?: string;
+        password?: string;
+        turnstile?: string;
+      };
+      const email = (body.email ?? "").trim().toLowerCase();
+      const password = body.password ?? "";
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) return bad("enter a valid email address");
+      if (password.length < 8) return bad("password must be at least 8 characters");
+
+      const allowedIp = ip ? await rateLimit(env, `signup:ip:${ip}`, 5, 3_600_000) : true;
+      if (!allowedIp) return bad("too many signups from this network, try again later", 429);
+      const allowedEmail = await rateLimit(env, `signup:email:${email}`, 4, 3_600_000);
+      if (!allowedEmail) return bad("too many attempts for this email, try again later", 429);
+      if (!(await verifyTurnstile(env, body.turnstile, ip))) return bad("verification failed, try again", 400);
+
+      const existing = await first<{ id: string; verified: number }>(
+        env,
+        "SELECT id, verified FROM users WHERE email = ?",
+        [email],
+      );
+      if (existing && existing.verified) return bad("an account with this email already exists, sign in", 409);
+
+      let userId = existing?.id ?? null;
+      if (!userId) {
+        userId = await createUser(env, email, password, { verified: false, signupIp: ip });
+      }
+      const code = newCode();
+      await run(
+        env,
+        "INSERT INTO email_codes (id, user_id, email, code_hash, purpose, expires_at, created_at) VALUES (?, ?, ?, ?, 'signup', ?, ?)",
+        [randomId("cod_"), userId, email, await hashCode(code, userId), Date.now() + 15 * 60_000, Date.now()],
+      );
+      const sent = await sendCode(env, email, code);
+      if (!sent.ok) return bad(`could not send the code: ${sent.error}`, 502);
+      return json({ ok: true, needsCode: true, email });
+    }
+
+    if (path === "/api/verify" && method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { email?: string; code?: string };
+      const email = (body.email ?? "").trim().toLowerCase();
+      const code = (body.code ?? "").trim();
+      if (!email || !/^\d{6}$/.test(code)) return bad("enter the 6 digit code");
+      const ip = clientIp(request);
+      if (ip && !(await rateLimit(env, `verify:ip:${ip}`, 20, 3_600_000))) {
+        return bad("too many attempts, try again later", 429);
+      }
+      const user = await first<{ id: string; verified: number }>(
+        env,
+        "SELECT id, verified FROM users WHERE email = ?",
+        [email],
+      );
+      if (!user) return bad("wrong code", 400);
+      const record = await first<{ id: string; code_hash: string; attempts: number; expires_at: number }>(
+        env,
+        "SELECT id, code_hash, attempts, expires_at FROM email_codes WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
+        [user.id],
+      );
+      if (!record) return bad("request a new code", 400);
+      if (record.expires_at < Date.now()) return bad("that code has expired, request a new one", 400);
+      if (record.attempts >= 5) return bad("too many tries on this code, request a new one", 429);
+      const expected = await hashCode(code, user.id);
+      if (expected !== record.code_hash) {
+        await run(env, "UPDATE email_codes SET attempts = attempts + 1 WHERE id = ?", [record.id]);
+        return bad("wrong code", 400);
+      }
+      await batch(env, [
+        { sql: "UPDATE users SET verified = 1 WHERE id = ?", params: [user.id] },
+        { sql: "DELETE FROM email_codes WHERE user_id = ?", params: [user.id] },
+      ]);
+      const sid = await createSession(env, user.id, request.headers.get("user-agent"));
+      return json({ ok: true }, { headers: { "set-cookie": sessionCookie(sid) } });
+    }
+
+    if (path === "/api/resend-code" && method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { email?: string };
+      const email = (body.email ?? "").trim().toLowerCase();
+      if (!email) return bad("email required");
+      if (!(await rateLimit(env, `code:email:${email}`, 3, 15 * 60_000))) {
+        return bad("a code was just sent, wait a few minutes", 429);
+      }
+      const user = await first<{ id: string; verified: number }>(
+        env,
+        "SELECT id, verified FROM users WHERE email = ?",
+        [email],
+      );
+      if (!user || user.verified) return json({ ok: true });
+      const code = newCode();
+      await run(
+        env,
+        "INSERT INTO email_codes (id, user_id, email, code_hash, purpose, expires_at, created_at) VALUES (?, ?, ?, ?, 'signup', ?, ?)",
+        [randomId("cod_"), user.id, email, await hashCode(code, user.id), Date.now() + 15 * 60_000, Date.now()],
+      );
+      await sendCode(env, email, code);
+      return json({ ok: true });
+    }
+
+    if (path === "/api/admin/secret" && method === "POST") {
+      const presented = request.headers.get("x-setup-token") ?? url.searchParams.get("t");
+      if (!env.SETUP_TOKEN || presented !== env.SETUP_TOKEN) {
+        return bad("forbidden", 403);
+      }
+      const raw = await request.text();
+      let body: Record<string, string> = {};
+      try {
+        body = JSON.parse(raw) as Record<string, string>;
+      } catch {
+        return bad("body must be json");
+      }
+      for (const [key, value] of Object.entries(body)) {
+        if (typeof value !== "string" || !value) continue;
+        await run(env, "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value]);
+      }
+      return json({ ok: true, keys: Object.keys(body) });
+    }
+
+    if (path === "/api/admin/resend" && method === "POST") {
+      const presentedResend = request.headers.get("x-setup-token") ?? url.searchParams.get("t");
+      if (!env.SETUP_TOKEN || presentedResend !== env.SETUP_TOKEN) {
+        return bad("forbidden", 403);
+      }
+      const key =
+        (await first<{ value: string }>(env, "SELECT value FROM meta WHERE key = 'resend_admin_key'")) ??
+        (await first<{ value: string }>(env, "SELECT value FROM meta WHERE key = 'resend_key'"));
+      if (!key?.value) return bad("no resend key stored", 400);
+      const body = (await request.json()) as { path: string; method?: string; body?: unknown };
+      const response = await fetch(`https://api.resend.com${body.path}`, {
+        method: body.method ?? "GET",
+        headers: { authorization: `Bearer ${key.value}`, "content-type": "application/json" },
+        body: body.body ? JSON.stringify(body.body) : undefined,
+      });
+      const text = await response.text();
+      return new Response(text, { status: response.status, headers: { "content-type": "application/json" } });
+    }
+
     if (path === "/api/admin/reset" && method === "POST") {
       if (!env.SETUP_TOKEN || request.headers.get("x-setup-token") !== env.SETUP_TOKEN) {
         return bad("forbidden", 403);
@@ -128,7 +317,9 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     }
 
     if (path === "/api/me" && method === "GET") {
-      return json({ user });
+      return json({
+        user: user ? { id: user.id, email: user.email, plan: user.plan, siteLimit: user.site_limit } : null,
+      });
     }
 
     if (!user) return bad("unauthorized", 401);
@@ -148,6 +339,20 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       const body = (await request.json()) as { url?: string; name?: string };
       const normalized = normalizeUrl(body.url ?? "");
       if (!normalized) return bad("enter a valid address");
+      const count = await first<{ n: number }>(env, "SELECT COUNT(*) AS n FROM sites WHERE user_id = ?", [user.id]);
+      const limit = user.site_limit ?? FREE_SITE_LIMIT;
+      if ((count?.n ?? 0) >= limit) {
+        return json(
+          {
+            error: "limit",
+            limitReached: true,
+            limit,
+            upgradeUrl: UPGRADE_URL,
+            message: `The free plan watches ${limit} sites.`,
+          },
+          { status: 402 },
+        );
+      }
       const existing = await first<{ id: string }>(env, "SELECT id FROM sites WHERE user_id = ? AND url = ?", [
         user.id,
         normalized,
@@ -258,14 +463,18 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       const limit = clamp(Number(url.searchParams.get("limit") ?? 50), 1, 200);
       const alerts = await all(
         env,
-        "SELECT a.*, s.name AS site_name FROM alerts a LEFT JOIN sites s ON s.id = a.site_id ORDER BY a.ts DESC LIMIT ?",
-        [limit],
+        "SELECT a.*, s.name AS site_name FROM alerts a JOIN sites s ON s.id = a.site_id WHERE s.user_id = ? ORDER BY a.ts DESC LIMIT ?",
+        [user.id, limit],
       );
       return json({ alerts });
     }
 
     if (path === "/api/alerts/read" && method === "POST") {
-      await run(env, "UPDATE alerts SET read_at = ? WHERE read_at IS NULL", [Date.now()]);
+      await run(
+        env,
+        "UPDATE alerts SET read_at = ? WHERE read_at IS NULL AND site_id IN (SELECT id FROM sites WHERE user_id = ?)",
+        [Date.now(), user.id],
+      );
       return json({ ok: true });
     }
 
@@ -473,7 +682,8 @@ async function overview(env: Env, userId: string) {
 
   const alerts = await all(
     env,
-    "SELECT a.id, a.ts, a.title, a.text, a.ok, a.channel, a.site_id FROM alerts a ORDER BY a.ts DESC LIMIT 8",
+    "SELECT a.id, a.ts, a.title, a.text, a.ok, a.channel, a.site_id FROM alerts a JOIN sites s ON s.id = a.site_id WHERE s.user_id = ? ORDER BY a.ts DESC LIMIT 8",
+    [userId],
   );
 
   const siteList = sites.map((site) => {

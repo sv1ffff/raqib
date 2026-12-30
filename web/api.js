@@ -19,6 +19,10 @@ async function req(path, options = {}) {
 }
 
 export const api = {
+  config: () => req("/api/config"),
+  signup: (body) => req("/api/signup", { method: "POST", body: JSON.stringify(body) }),
+  verify: (body) => req("/api/verify", { method: "POST", body: JSON.stringify(body) }),
+  resendCode: (body) => req("/api/resend-code", { method: "POST", body: JSON.stringify(body) }),
   setupStatus: () => req("/api/setup/status"),
   setup: (body) => req("/api/setup", { method: "POST", body: JSON.stringify(body) }),
   login: (body) => req("/api/login", { method: "POST", body: JSON.stringify(body) }),

@@ -36,6 +36,20 @@ export class RaqibDB implements DurableObject {
     for (const statement of SCHEMA_STATEMENTS) {
       this.ctx.storage.sql.exec(statement);
     }
+    // additive column migrations for tables that already exist
+    const columns: [string, string][] = [
+      ["users", "verified INTEGER NOT NULL DEFAULT 1"],
+      ["users", "plan TEXT NOT NULL DEFAULT 'free'"],
+      ["users", "site_limit INTEGER NOT NULL DEFAULT 3"],
+      ["users", "signup_ip TEXT"],
+    ];
+    for (const [table, column] of columns) {
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+      } catch {
+        /* already there */
+      }
+    }
     this.ready = true;
   }
 

@@ -419,20 +419,44 @@ export function settingsPage(settings, user) {
   </div>`;
 }
 
-export function authPage(mode) {
+export function authPage(mode, options = {}) {
   const isSetup = mode === "setup";
+  const isSignup = mode === "signup";
+  const isVerify = mode === "verify";
+  const email = options.email ?? "";
+  const title = isSetup ? "Set up raqib" : isSignup ? "Create your account" : isVerify ? "Check your email" : "Welcome back";
+  const sub = isSetup
+    ? "This instance is yours. Choose the password you will sign in with."
+    : isSignup
+      ? "Watch up to three sites free. We will email you a code to confirm it is you."
+      : isVerify
+        ? `We sent a six digit code to ${esc(email)}. It expires in fifteen minutes.`
+        : "Sign in to watch your sites.";
+
+  const body = isVerify
+    ? `<form id="auth-form">
+        <label class="field"><span>Six digit code</span><input id="auth-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required autofocus /></label>
+        <button class="chip chip-action wide" type="submit">Confirm</button>
+        <p class="auth-error" id="auth-error"></p>
+        <button class="link-btn" type="button" id="resend">Send a new code</button>
+      </form>`
+    : `<form id="auth-form">
+        <label class="field"><span>Email</span><input id="auth-email" type="email" autocomplete="username" required value="${esc(isSetup ? "santadisx@gmail.com" : email)}" /></label>
+        <label class="field"><span>Password</span><input id="auth-password" type="password" autocomplete="${isSignup || isSetup ? "new-password" : "current-password"}" required minlength="8" /></label>
+        ${isSignup ? `<div id="turnstile" class="turnstile"></div>` : ""}
+        <button class="chip chip-action wide" type="submit">${isSetup ? "Create account" : isSignup ? "Create account" : "Sign in"}</button>
+        <p class="auth-error" id="auth-error"></p>
+        ${isSignup || isSetup ? "" : `<p class="auth-alt">No account yet? <a href="/signup">Create one</a></p>`}
+      </form>`;
+
   return `
   <div class="auth-wrap">
     <div class="auth-card">
       <div class="auth-logo">r</div>
-      <h2>${isSetup ? "Set up raqib" : "Welcome back"}</h2>
-      <p class="hint">${isSetup ? "This instance is yours. Choose the password you will sign in with." : "Sign in to watch your sites."}</p>
-      <form id="auth-form">
-        <label class="field"><span>Email</span><input id="auth-email" type="email" autocomplete="username" required value="${isSetup ? "santadisx@gmail.com" : ""}" ${isSetup ? "" : "autofocus"} /></label>
-        <label class="field"><span>Password</span><input id="auth-password" type="password" autocomplete="${isSetup ? "new-password" : "current-password"}" required minlength="8" /></label>
-        <button class="chip chip-action wide" type="submit">${isSetup ? "Create account" : "Sign in"}</button>
-        <p class="auth-error" id="auth-error"></p>
-      </form>
+      <h2>${title}</h2>
+      <p class="hint">${sub}</p>
+      ${body}
+      ${isSignup ? `<p class="auth-alt">Already watching? <a href="/login">Sign in</a></p>` : ""}
     </div>
   </div>`;
 }

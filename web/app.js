@@ -79,11 +79,18 @@ async function route() {
     }
     const me = await api.me();
     if (!me.user) {
+      if (path === "/signup") return renderAuth("signup");
+      if (path === "/verify") {
+        const email = new URLSearchParams(location.search).get("email") ?? "";
+        return renderAuth("verify", { email });
+      }
       if (path !== "/login") return navigate("/login", true);
       renderAuth("login");
       return;
     }
-    if (path === "/login" || path === "/setup") return navigate("/", true);
+    if (path === "/login" || path === "/setup" || path === "/signup" || path === "/verify") {
+      return navigate("/", true);
+    }
 
     if (path === "/" || path === "") {
       const data = await api.overview();
@@ -124,19 +131,88 @@ async function route() {
   }
 }
 
-function renderAuth(mode) {
-  root.innerHTML = authShell(authPage(mode));
+let turnstileToken = null;
+
+async function loadTurnstile(siteKey) {
+  if (!siteKey) return;
+  if (!window.turnstile) {
+    await new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      script.async = true;
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.appendChild(script);
+    });
+  }
+  const node = document.getElementById("turnstile");
+  if (node && window.turnstile) {
+    window.turnstile.render(node, {
+      sitekey: siteKey,
+      theme: "dark",
+      callback: (token) => {
+        turnstileToken = token;
+      },
+    });
+  }
+}
+
+function renderAuth(mode, options = {}) {
+  root.innerHTML = authShell(authPage(mode, options));
   const form = document.getElementById("auth-form");
+  const errorNode = document.getElementById("auth-error");
+
+  if (mode === "signup") {
+    api
+      .config()
+      .then((config) => loadTurnstile(config.turnstileSiteKey))
+      .catch(() => {});
+  }
+
+  if (mode === "verify") {
+    const resend = document.getElementById("resend");
+    resend?.addEventListener("click", async () => {
+      errorNode.textContent = "";
+      try {
+        await api.resendCode({ email: options.email });
+        errorNode.style.color = "var(--lime)";
+        errorNode.textContent = "New code sent.";
+      } catch (error) {
+        errorNode.style.color = "";
+        errorNode.textContent = error.message;
+      }
+    });
+  }
+
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const email = document.getElementById("auth-email").value.trim();
-    const password = document.getElementById("auth-password").value;
-    const errorNode = document.getElementById("auth-error");
+    errorNode.style.color = "";
     errorNode.textContent = "";
     try {
-      const token = new URLSearchParams(location.search).get("token") ?? undefined;
-      if (mode === "setup") await api.setup({ email, password, token });
-      else await api.login({ email, password });
+      if (mode === "verify") {
+        const code = document.getElementById("auth-code").value.trim();
+        await api.verify({ email: options.email, code });
+        navigate("/", true);
+        return;
+      }
+      const email = document.getElementById("auth-email").value.trim();
+      const password = document.getElementById("auth-password").value;
+      if (mode === "signup") {
+        await api.signup({ email, password, turnstile: turnstileToken });
+        navigate(`/verify?email=${encodeURIComponent(email)}`, true);
+        return;
+      }
+      if (mode === "setup") {
+        const token = new URLSearchParams(location.search).get("token") ?? undefined;
+        await api.setup({ email, password, token });
+        navigate("/", true);
+        return;
+      }
+      const result = await api.login({ email, password });
+      if (result.needsVerification) {
+        navigate(`/verify?email=${encodeURIComponent(email)}`, true);
+        return;
+      }
       navigate("/", true);
     } catch (error) {
       errorNode.textContent = error.message;
@@ -184,9 +260,29 @@ function addSiteDialog() {
           dialog.close();
           navigate(`/sites/${result.site.id}`);
         } catch (error) {
+          if (error.status === 402 || /limit/i.test(error.message)) {
+            dialog.close();
+            upgradeDialog();
+            return;
+          }
           errorNode.textContent = error.message;
         }
       });
+    },
+  );
+}
+
+function upgradeDialog() {
+  openDialog(
+    `<div class="dialog-body">
+      <h3>Free plan: three sites</h3>
+      <p class="hint">You are watching three sites already. The paid plan lifts the limit and keeps everything else the same: same checks, same alerts, no ads.</p>
+      <a class="chip chip-action wide" href="https://instagram.com/ostrevon" target="_blank" rel="noreferrer">Ask about the paid plan</a>
+      <p class="auth-alt">Message @ostrevon on Instagram and we will sort it out.</p>
+      <div class="row-actions"><button class="chip" type="button" data-close>Close</button></div>
+    </div>`,
+    (dialog) => {
+      dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
     },
   );
 }

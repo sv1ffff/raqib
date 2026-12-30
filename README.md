@@ -15,6 +15,14 @@ Live at **https://raqib.saiff.cyou**
 </p>
 
 
+## Accounts
+
+raqib is open to anyone: sign up with an email and a password, and a six-digit code sent to that address confirms it. Each account is fully separate — your sites, checks, incidents, alerts and Telegram link belong to your account alone and no other account can read or touch them.
+
+Every account gets three sites. Adding a fourth shows the upgrade button instead.
+
+Signups are protected by per-network and per-email rate limits, an emailed code, and a Cloudflare Turnstile check, so a script can't fill the database with accounts.
+
 ## What it checks
 
 | Check | What it does | Default cadence |
@@ -37,10 +45,14 @@ No servers to pay for, no external database, no third-party monitoring service.
 
 ## API
 
-All endpoints are JSON and sit behind a session cookie, except health and setup.
+All endpoints are JSON and sit behind a session cookie, except health, config, signup and verification.
 
 ```
 GET    /api/health
+GET    /api/config                public signup config (Turnstile site key)
+POST   /api/signup                create an account, mails a six-digit code
+POST   /api/verify                confirm the code, opens the session
+POST   /api/resend-code
 GET    /api/setup/status
 POST   /api/setup                 first-run owner account
 POST   /api/login  /api/logout
@@ -62,7 +74,7 @@ python3 scripts/build.py     # embeds the web assets, compiles, bundles the work
 python3 scripts/deploy.py    # uploads the worker, sets the cron, attaches the domain
 ```
 
-`scripts/deploy.py` expects a Cloudflare API token in `$TOKEN_FILE` and your account and zone ids at the top of the file. The worker needs two bindings: the `DB` Durable Object namespace and `OWNER_EMAIL`, the single address allowed to claim the instance.
+`scripts/deploy.py` expects a Cloudflare API token in `$TOKEN_FILE` and your account and zone ids at the top of the file. The worker needs two bindings: the `DB` Durable Object namespace and `OWNER_EMAIL`, the address that owns the instance. Signup codes go out through [Resend](https://resend.com); set the API key and the Turnstile secret once with `POST /api/admin/secret?t=$SETUP_TOKEN` after deploying.
 
 The first visit to a fresh deployment opens a setup screen; the account it creates is the owner.
 
