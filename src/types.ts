@@ -48,3 +48,31 @@ export type Check = {
   latency_ms: number | null;
   detail: string | null;
 };
+
+export type Maintenance = {
+  id: string;
+  user_id: string;
+  site_id: string | null;
+  starts_at: number;
+  ends_at: number;
+  note: string | null;
+  created_at: number;
+};
+
+export type CustomCheck = {
+  id: string;
+  site_id: string;
+  user_id: string;
+  name: string;
+  kind: string;
+  url: string;
+  expect: string | null;
+  enabled: number;
+  interval_minutes: number;
+  next_at: number;
+  last_ok: number | null;
+  last_note: string | null;
+  last_at: number | null;
+  last_ms: number | null;
+  created_at: number;
+};

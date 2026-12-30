@@ -2,48 +2,160 @@ export const USER_AGENT = "Raqib/1.0 (+https://raqib.saiff.cyou)";
 const HTTP_TIMEOUT_MS = 15000;
 const MAX_HTML_BYTES = 400_000;
 
+export type Hop = { url: string; status: number; ms: number };
+
+export type DnsInfo = { ms: number | null; v4: string[]; v6: string[]; error: string | null };
+
 export type HttpResult = {
   ok: boolean;
   status: number | null;
   latency: number;
   error: string | null;
+  /** Time to the first response header, in ms. This is the number that moves when a site gets slow. */
+  ttfb: number | null;
+  /** Time to the last byte we were willing to read, in ms. */
+  total: number;
+  bytes: number;
+  truncated: boolean;
+  chain: Hop[];
+  dns: DnsInfo | null;
+  contentType: string | null;
+  finalUrl: string | null;
 };
+
+const REDIRECT_MAX = 5;
+const BODY_CAP = 512_000;
+
+/**
+ * DNS is measured against 1.1.1.1 over DoH, because a Worker's own fetch does
+ * not expose the resolver step. It answers two questions: how long a lookup
+ * takes, and whether the host has an IPv6 address at all.
+ */
+export async function resolveDns(host: string): Promise<DnsInfo> {
+  const started = Date.now();
+  const query = async (type: "A" | "AAAA"): Promise<string[]> => {
+    const response = await fetch(
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`,
+      {
+        headers: { accept: "application/dns-json", "user-agent": USER_AGENT },
+        signal: AbortSignal.timeout(6000),
+      },
+    );
+    if (!response.ok) {
+      await response.body?.cancel();
+      return [];
+    }
+    const body = (await response.json()) as { Answer?: { data?: string }[] };
+    return (body.Answer ?? []).map((row) => row.data ?? "").filter(Boolean);
+  };
+  try {
+    const [v4, v6] = await Promise.all([query("A"), query("AAAA")]);
+    return { ms: Date.now() - started, v4, v6, error: null };
+  } catch (e) {
+    return { ms: null, v4: [], v6: [], error: describeError(e) };
+  }
+}
 
 export async function checkHttp(url: string): Promise<HttpResult> {
   const started = Date.now();
+  const dnsPromise = resolveDns(hostOf(url));
+  const chain: Hop[] = [];
+  let current = url;
   let response: Response | null = null;
   let error: string | null = null;
-  try {
-    response = await fetch(url, {
-      method: "GET",
-      redirect: "follow",
-      headers: {
-        "user-agent": USER_AGENT,
-        accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-        "cache-control": "no-cache",
-      },
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-      cf: { cacheTtl: 0, cacheEverything: false },
-    } as RequestInit);
-  } catch (e) {
-    error = describeError(e);
-  }
-  const latency = Date.now() - started;
-  const status = response ? response.status : null;
-  if (response?.body) {
+  let ttfb: number | null = null;
+
+  for (let hop = 0; hop <= REDIRECT_MAX; hop += 1) {
+    const hopStart = Date.now();
     try {
-      await response.body.cancel();
+      response = await fetch(current, {
+        method: "GET",
+        redirect: "manual",
+        headers: {
+          "user-agent": USER_AGENT,
+          accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+          "cache-control": "no-cache",
+        },
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        cf: { cacheTtl: 0, cacheEverything: false },
+      } as RequestInit);
+    } catch (e) {
+      error = describeError(e);
+      response = null;
+      break;
+    }
+    if (ttfb === null) ttfb = Date.now() - started;
+    chain.push({ url: current, status: response.status, ms: Date.now() - hopStart });
+    const location = response.headers.get("location");
+    const redirecting = response.status >= 300 && response.status < 400 && !!location;
+    if (!redirecting) break;
+    try {
+      await response.body?.cancel();
     } catch {
-      /* body already consumed or locked */
+      /* already consumed */
+    }
+    if (hop === REDIRECT_MAX) break;
+    try {
+      current = new URL(location as string, current).toString();
+    } catch {
+      break;
     }
   }
+
+  let bytes = 0;
+  let truncated = false;
+  let contentType: string | null = null;
+  if (response) {
+    contentType = response.headers.get("content-type");
+    const declared = Number(response.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > 0) {
+      bytes = declared;
+      truncated = declared > BODY_CAP;
+      try {
+        await response.body?.cancel();
+      } catch {
+        /* nothing to cancel */
+      }
+    } else if (response.body) {
+      const reader = response.body.getReader();
+      try {
+        while (bytes < BODY_CAP) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+        }
+        truncated = bytes >= BODY_CAP;
+        await reader.cancel();
+      } catch {
+        /* body ended early */
+      }
+    }
+  }
+
+  const total = Date.now() - started;
+  const status = response ? response.status : null;
   const blocked = status === 401 || status === 403 || status === 429;
   const ok = (status !== null && status >= 200 && status < 400) || blocked;
+  let dns: DnsInfo | null = null;
+  try {
+    dns = await dnsPromise;
+  } catch {
+    dns = null;
+  }
+
   return {
     ok,
     status,
-    latency,
+    latency: ttfb ?? total,
     error: ok ? (blocked ? `http ${status} — access blocked` : null) : error ?? httpError(status),
+    ttfb,
+    total,
+    bytes,
+    truncated,
+    chain,
+    dns,
+    contentType,
+    finalUrl: chain.length ? chain[chain.length - 1].url : null,
   };
 }
 
@@ -439,5 +551,89 @@ export async function checkLink(url: string): Promise<{ status: number | null; o
     return { status, ok, note: blocked ? "blocked" : null };
   } catch (e) {
     return { status: null, ok: false, note: describeError(e) };
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Custom checks: contains, json, redirect                            */
+/* ------------------------------------------------------------------ */
+
+export type CustomResult = {
+  ok: boolean;
+  note: string;
+  ms: number;
+  status: number | null;
+  finalUrl: string | null;
+};
+
+const trimSlash = (value: string) => value.replace(/\/+$/, "");
+
+export async function runCustomCheck(
+  kind: string,
+  url: string,
+  expect: string | null,
+): Promise<CustomResult> {
+  const started = Date.now();
+  const want = (expect ?? "").trim();
+  try {
+    if (kind === "redirect") {
+      const result = await checkHttp(url);
+      const finalUrl = result.finalUrl ?? url;
+      const landed = !want || trimSlash(finalUrl) === trimSlash(want) || trimSlash(finalUrl).startsWith(trimSlash(want));
+      return {
+        ok: result.ok && landed,
+        note: landed ? `landed on ${finalUrl}` : `landed on ${finalUrl}, expected ${want}`,
+        ms: Date.now() - started,
+        status: result.status,
+        finalUrl,
+      };
+    }
+
+    const response = await fetch(url, {
+      redirect: "follow",
+      headers: {
+        "user-agent": USER_AGENT,
+        accept: kind === "json" ? "application/json, text/plain;q=0.8" : "text/html, */*;q=0.8",
+      },
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      cf: { cacheTtl: 0 },
+    } as RequestInit);
+    const status = response.status;
+    const text = (await response.text()).slice(0, MAX_HTML_BYTES);
+    const reachable = status >= 200 && status < 400;
+
+    if (kind === "json") {
+      let parsed = true;
+      try {
+        JSON.parse(text);
+      } catch {
+        parsed = false;
+      }
+      if (!parsed) {
+        return { ok: false, note: "response is not valid JSON", ms: Date.now() - started, status, finalUrl: response.url };
+      }
+      if (!want) {
+        return { ok: reachable, note: "valid JSON", ms: Date.now() - started, status, finalUrl: response.url };
+      }
+      const found = text.includes(want);
+      return {
+        ok: reachable && found,
+        note: found ? `contains ${want}` : `JSON is missing ${want}`,
+        ms: Date.now() - started,
+        status,
+        finalUrl: response.url,
+      };
+    }
+
+    const found = want ? text.toLowerCase().includes(want.toLowerCase()) : true;
+    return {
+      ok: reachable && found,
+      note: !reachable ? `http ${status}` : found ? `found "${want}"` : `"${want}" not found`,
+      ms: Date.now() - started,
+      status,
+      finalUrl: response.url,
+    };
+  } catch (e) {
+    return { ok: false, note: describeError(e), ms: Date.now() - started, status: null, finalUrl: null };
   }
 }
