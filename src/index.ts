@@ -1,4 +1,5 @@
 import { handleApi } from "./api";
+import { badgeFor } from "./badge";
 import { ASSETS } from "./assets";
 import { RaqibDB } from "./db";
 import { runScheduler } from "./scheduler";
@@ -11,6 +12,20 @@ export default {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) {
       return handleApi(request, env, ctx);
+    }
+    const badge = /^\/badge\/([a-z0-9]+)\.svg$/i.exec(url.pathname);
+    if (badge) {
+      const found = await badgeFor(env, badge[1]);
+      if (!found) return new Response("Not found", { status: 404 });
+      return new Response(found.svg, {
+        headers: {
+          "content-type": "image/svg+xml; charset=utf-8",
+          // Short enough to stay honest when a site goes down, long enough that
+          // a README full of badges never costs more than a few reads a minute.
+          "cache-control": "public, max-age=60, s-maxage=60",
+          "x-content-type-options": "nosniff",
+        },
+      });
     }
     const path = url.pathname === "/" ? "/index.html" : url.pathname;
     const asset = ASSETS[path] ?? (path.includes(".") ? null : ASSETS["/index.html"]);
