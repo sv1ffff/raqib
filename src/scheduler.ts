@@ -1,10 +1,11 @@
 import { all, batch, first, run } from "./db";
-import { auditSeo, checkHttp, checkLink, checkSsl, extractLinks, hostOf } from "./checks";
-import { deliverAlert, getSettings, randomId, type Settings } from "./alerts";
-import type { Env, Incident, Site } from "./types";
+import { auditSeo, checkHttp, checkLink, checkSsl, extractLinks, hostOf, runCustomCheck } from "./checks";
+import { alertsPaused, deliverAlert, getSettings, randomId, type Settings } from "./alerts";
+import type { CustomCheck, Env, Incident, Site } from "./types";
 
 const SLOW_MS = 4000;
-const HTTP_BATCH = 8;
+const HTTP_BATCH = 12;
+const HTTP_CONCURRENCY = 6;
 const SSL_BATCH = 3;
 const SEO_BATCH = 1;
 const LINK_BATCH = 8;
@@ -25,6 +26,8 @@ export async function runScheduler(env: Env): Promise<void> {
     ["ssl", () => sslPass(env, now, settingsFor)],
     ["seo", () => seoPass(env, now, settingsFor)],
     ["links", () => linkPass(env, now, settingsFor)],
+    ["custom", () => customPass(env, now, settingsFor)],
+    ["backfill", () => backfillRollups(env)],
     ["prune", () => prune(env, now)],
   ];
   for (const [name, stage] of stages) {
@@ -45,118 +48,139 @@ async function httpPass(env: Env, now: number, settingsFor: SettingsLookup) {
     "SELECT * FROM sites WHERE enabled = 1 AND next_http_at <= ? ORDER BY next_http_at LIMIT ?",
     [now, HTTP_BATCH],
   );
+  // Checks run side by side, so one slow host does not hold up the other eleven.
+  await mapLimit(due, HTTP_CONCURRENCY, (site) => httpOne(env, site, settingsFor));
+}
 
-  for (const site of due) {
-    const result = await checkHttp(site.url);
-    const slow = result.ok && result.latency > SLOW_MS;
-    const status = !result.ok ? "down" : slow ? "slow" : "up";
-    const statusChanged = site.status !== status;
-    const next = Date.now() + Math.max(1, site.interval_minutes) * 60_000;
+async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promise<void> {
+  const result = await checkHttp(site.url);
+  const ts = Date.now();
+  const slow = result.ok && result.latency > SLOW_MS;
+  const status = !result.ok ? "down" : slow ? "slow" : "up";
+  const statusChanged = site.status !== status;
+  const next = ts + Math.max(1, site.interval_minutes) * 60_000;
+  const hour = Math.floor(ts / 3_600_000);
+  const day = Math.floor(ts / 86_400_000);
+  const detail = JSON.stringify({
+    ttfb: result.ttfb,
+    total: result.total,
+    bytes: result.bytes,
+    truncated: result.truncated,
+    type: result.contentType,
+    final: result.finalUrl,
+    chain: result.chain.slice(0, 6),
+    dns: result.dns,
+  });
 
-    await batch(env, [
-      {
-        sql: "INSERT INTO checks (site_id, kind, ts, ok, status_code, latency_ms, detail) VALUES (?, 'http', ?, ?, ?, ?, ?)",
-        params: [
-          site.id,
-          Date.now(),
-          result.ok ? 1 : 0,
-          result.status,
-          result.latency,
-          result.error,
-        ],
-      },
-      {
-        sql: "UPDATE sites SET last_http_at = ?, last_status_code = ?, last_latency_ms = ?, last_error = ?, status = ?, status_since = ?, next_http_at = ? WHERE id = ?",
-        params: [
-          Date.now(),
-          result.status,
-          result.latency,
-          result.error,
-          status,
-          statusChanged ? Date.now() : site.status_since ?? Date.now(),
-          next,
-          site.id,
-        ],
-      },
-    ]);
+  await batch(env, [
+    {
+      sql: "INSERT INTO checks (site_id, kind, ts, ok, status_code, latency_ms, detail) VALUES (?, 'http', ?, ?, ?, ?, ?)",
+      params: [site.id, ts, result.ok ? 1 : 0, result.status, result.latency, detail],
+    },
+    {
+      sql: "UPDATE sites SET last_http_at = ?, last_status_code = ?, last_latency_ms = ?, last_error = ?, status = ?, status_since = ?, next_http_at = ? WHERE id = ?",
+      params: [
+        ts,
+        result.status,
+        result.latency,
+        result.error,
+        status,
+        statusChanged ? ts : site.status_since ?? ts,
+        next,
+        site.id,
+      ],
+    },
+    {
+      sql: `INSERT INTO rollup_hourly (site_id, hour, total, ok, sum_latency, max_latency) VALUES (?, ?, 1, ?, ?, ?)
+            ON CONFLICT(site_id, hour) DO UPDATE SET total = total + 1, ok = ok + excluded.ok,
+              sum_latency = sum_latency + excluded.sum_latency, max_latency = MAX(max_latency, excluded.max_latency)`,
+      params: [site.id, hour, result.ok ? 1 : 0, result.latency, result.latency],
+    },
+    {
+      sql: `INSERT INTO rollup_daily (site_id, day, total, ok, sum_latency, max_latency) VALUES (?, ?, 1, ?, ?, ?)
+            ON CONFLICT(site_id, day) DO UPDATE SET total = total + 1, ok = ok + excluded.ok,
+              sum_latency = sum_latency + excluded.sum_latency, max_latency = MAX(max_latency, excluded.max_latency)`,
+      params: [site.id, day, result.ok ? 1 : 0, result.latency, result.latency],
+    },
+  ]);
 
-    const settings = await settingsFor(site.user_id);
+  const settings = await settingsFor(site.user_id);
+  const pause = await alertsPaused(env, site.user_id, site.id, ts);
 
-    if (!result.ok) {
-      const existing = await first<Incident>(
+  if (!result.ok) {
+    const existing = await first<Incident>(
+      env,
+      "SELECT * FROM incidents WHERE site_id = ? AND kind = 'down' AND resolved_at IS NULL",
+      [site.id],
+    );
+    if (!existing && !pause.paused) {
+      const id = randomId("inc_");
+      const summary = result.error ?? `HTTP ${result.status}`;
+      await run(
         env,
-        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'down' AND resolved_at IS NULL",
-        [site.id],
+        "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'down', 'critical', ?, ?, ?)",
+        [id, site.id, summary, Date.now(), JSON.stringify({ status: result.status })],
       );
-      if (!existing) {
-        const id = randomId("inc_");
-        const summary = result.error ?? `HTTP ${result.status}`;
-        await run(
-          env,
-          "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'down', 'critical', ?, ?, ?)",
-          [id, site.id, summary, Date.now(), JSON.stringify({ status: result.status })],
-        );
+      await deliverAlert(env, settings, {
+        siteId: site.id,
+        incidentId: id,
+        title: `${site.name} is down`,
+        text: `🔴 <b>${escapeHtml(site.name)}</b> is down\n${site.url}\n${escapeHtml(summary)} · ${timeLabel(Date.now())}`,
+      });
+    }
+  } else {
+    const open = await first<Incident>(
+      env,
+      "SELECT * FROM incidents WHERE site_id = ? AND kind = 'down' AND resolved_at IS NULL",
+      [site.id],
+    );
+    if (open) {
+      await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
+      if (!settings || settings.notify_resolved) {
         await deliverAlert(env, settings, {
           siteId: site.id,
-          incidentId: id,
-          title: `${site.name} is down`,
-          text: `🔴 <b>${escapeHtml(site.name)}</b> is down\n${site.url}\n${escapeHtml(summary)} · ${timeLabel(Date.now())}`,
+          incidentId: open.id,
+          title: `${site.name} is back up`,
+          text: `🟢 <b>${escapeHtml(site.name)}</b> is back up after ${durationLabel(Date.now() - open.started_at)}`,
         });
-      }
-    } else {
-      const open = await first<Incident>(
-        env,
-        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'down' AND resolved_at IS NULL",
-        [site.id],
-      );
-      if (open) {
-        await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
-        if (!settings || settings.notify_resolved) {
-          await deliverAlert(env, settings, {
-            siteId: site.id,
-            incidentId: open.id,
-            title: `${site.name} is back up`,
-            text: `🟢 <b>${escapeHtml(site.name)}</b> is back up after ${durationLabel(Date.now() - open.started_at)}`,
-          });
-        }
       }
     }
+  }
 
-    if (slow) {
-      const open = await first<Incident>(
+  if (slow) {
+    const open = await first<Incident>(
+      env,
+      "SELECT * FROM incidents WHERE site_id = ? AND kind = 'slow' AND resolved_at IS NULL",
+      [site.id],
+    );
+    if (!open && !pause.paused) {
+      const id = randomId("inc_");
+      await run(
         env,
-        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'slow' AND resolved_at IS NULL",
-        [site.id],
+        "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'slow', 'warning', ?, ?, ?)",
+        [
+          id,
+          site.id,
+          `Responding in ${result.latency} ms`,
+          Date.now(),
+          JSON.stringify({ latency: result.latency }),
+        ],
       );
-      if (!open) {
-        const id = randomId("inc_");
-        await run(
-          env,
-          "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'slow', 'warning', ?, ?, ?)",
-          [
-            id,
-            site.id,
-            `Responding in ${result.latency} ms`,
-            Date.now(),
-            JSON.stringify({ latency: result.latency }),
-          ],
-        );
-        await deliverAlert(env, settings, {
-          siteId: site.id,
-          incidentId: id,
-          title: `${site.name} is slow`,
-          text: `🟠 <b>${escapeHtml(site.name)}</b> is slow\n${site.url}\n${result.latency} ms (threshold ${SLOW_MS} ms)`,
-        });
-      }
-    } else if (result.ok) {
-      const open = await first<Incident>(
-        env,
-        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'slow' AND resolved_at IS NULL",
-        [site.id],
-      );
-      if (open) {
-        await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
-      }
+      await deliverAlert(env, settings, {
+        siteId: site.id,
+        incidentId: id,
+        title: `${site.name} is slow`,
+        text: `🟠 <b>${escapeHtml(site.name)}</b> is slow\n${site.url}\n${result.latency} ms (threshold ${SLOW_MS} ms)`,
+      });
+    }
+  } else if (result.ok) {
+    const open = await first<Incident>(
+      env,
+      "SELECT * FROM incidents WHERE site_id = ? AND kind = 'slow' AND resolved_at IS NULL",
+      [site.id],
+    );
+    if (open) {
+      await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
     }
   }
 }
@@ -377,12 +401,131 @@ async function linkPass(env: Env, now: number, settingsFor: SettingsLookup) {
   }
 }
 
+/* ----------------------------- custom checks ---------------------------- */
+
+async function customPass(env: Env, now: number, settingsFor: SettingsLookup) {
+  const due = await all<CustomCheck>(
+    env,
+    "SELECT * FROM custom_checks WHERE enabled = 1 AND next_at <= ? ORDER BY next_at LIMIT 12",
+    [now],
+  );
+  await mapLimit(due, 4, (check) => customOne(env, check, settingsFor));
+}
+
+async function customOne(env: Env, check: CustomCheck, settingsFor: SettingsLookup): Promise<void> {
+  const result = await runCustomCheck(check.kind, check.url, check.expect);
+  const ts = Date.now();
+  const next = ts + Math.max(1, check.interval_minutes) * 60_000;
+
+  await batch(env, [
+    {
+      sql: "INSERT INTO checks (site_id, kind, ts, ok, status_code, latency_ms, detail) VALUES (?, 'custom', ?, ?, ?, ?, ?)",
+      params: [
+        check.site_id,
+        ts,
+        result.ok ? 1 : 0,
+        result.status,
+        result.ms,
+        JSON.stringify({ check: check.id, name: check.name, kind: check.kind, note: result.note, final: result.finalUrl }),
+      ],
+    },
+    {
+      sql: "UPDATE custom_checks SET next_at = ?, last_ok = ?, last_note = ?, last_at = ?, last_ms = ? WHERE id = ?",
+      params: [next, result.ok ? 1 : 0, result.note, ts, result.ms, check.id],
+    },
+  ]);
+
+  const site = await first<Site>(env, "SELECT * FROM sites WHERE id = ?", [check.site_id]);
+  if (!site) return;
+  const open = await first<Incident>(
+    env,
+    "SELECT * FROM incidents WHERE site_id = ? AND kind = 'custom' AND ref = ? AND resolved_at IS NULL",
+    [check.site_id, check.id],
+  );
+
+  if (!result.ok && !open) {
+    const pause = await alertsPaused(env, check.user_id, check.site_id, ts);
+    if (pause.paused) return;
+    const settings = await settingsFor(check.user_id);
+    const id = randomId("inc_");
+    await run(
+      env,
+      "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta, ref) VALUES (?, ?, 'custom', 'warning', ?, ?, ?, ?)",
+      [
+        id,
+        check.site_id,
+        `${check.name}: ${result.note}`,
+        ts,
+        JSON.stringify({ check: check.id, note: result.note }),
+        check.id,
+      ],
+    );
+    await deliverAlert(env, settings, {
+      siteId: check.site_id,
+      incidentId: id,
+      title: `${site.name} ${check.name} failed`,
+      text: `🟠 <b>${escapeHtml(site.name)}</b> · ${escapeHtml(check.name)}\n${escapeHtml(result.note)}\n${check.url}`,
+    });
+  } else if (result.ok && open) {
+    await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [ts, open.id]);
+  }
+}
+
+/** Runs a list of async jobs with a fixed number in flight. */
+async function mapLimit<T>(items: T[], limit: number, job: (item: T) => Promise<void>): Promise<void> {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      try {
+        await job(items[index]);
+      } catch {
+        /* one failing site must not stop the rest of the pass */
+      }
+    }
+  });
+  await Promise.all(workers);
+}
+
+/* ------------------------------- backfill ------------------------------- */
+
+/**
+ * The raw checks already in the database predate the rollups. Fold them in once
+ * so the thirty day view opens with real history instead of an empty chart.
+ */
+async function backfillRollups(env: Env): Promise<void> {
+  const done = await first<{ value: string }>(env, "SELECT value FROM meta WHERE key = 'rollup_backfill_at'");
+  if (done) return;
+  await run(
+    env,
+    `INSERT INTO rollup_hourly (site_id, hour, total, ok, sum_latency, max_latency)
+     SELECT site_id, CAST(ts / 3600000 AS INTEGER), COUNT(*), SUM(ok), SUM(COALESCE(latency_ms, 0)), MAX(COALESCE(latency_ms, 0))
+     FROM checks WHERE kind = 'http'
+     GROUP BY site_id, CAST(ts / 3600000 AS INTEGER)
+     ON CONFLICT(site_id, hour) DO UPDATE SET total = excluded.total, ok = excluded.ok,
+       sum_latency = excluded.sum_latency, max_latency = excluded.max_latency`,
+  );
+  await run(
+    env,
+    `INSERT INTO rollup_daily (site_id, day, total, ok, sum_latency, max_latency)
+     SELECT site_id, CAST(ts / 86400000 AS INTEGER), COUNT(*), SUM(ok), SUM(COALESCE(latency_ms, 0)), MAX(COALESCE(latency_ms, 0))
+     FROM checks WHERE kind = 'http'
+     GROUP BY site_id, CAST(ts / 86400000 AS INTEGER)
+     ON CONFLICT(site_id, day) DO UPDATE SET total = excluded.total, ok = excluded.ok,
+       sum_latency = excluded.sum_latency, max_latency = excluded.max_latency`,
+  );
+  await mark(env, "rollup_backfill_at", String(Date.now()));
+}
+
 /* -------------------------------- pruning ------------------------------ */
 
 async function prune(env: Env, now: number) {
   if (now % 3_600_000 > 120_000) return; // once an hour, in the first couple of minutes
   await run(env, "DELETE FROM checks WHERE kind = 'http' AND ts < ?", [now - 7 * 86_400_000]);
   await run(env, "DELETE FROM checks WHERE kind != 'http' AND ts < ?", [now - 30 * 86_400_000]);
+  await run(env, "DELETE FROM rollup_hourly WHERE hour < ?", [Math.floor((now - 400 * 86_400_000) / 3_600_000)]);
+  await run(env, "DELETE FROM maintenance WHERE ends_at < ?", [now - 7 * 86_400_000]);
   await run(env, "DELETE FROM alerts WHERE ts < ?", [now - 90 * 86_400_000]);
   await run(env, "DELETE FROM sessions WHERE expires_at < ?", [now]);
 }

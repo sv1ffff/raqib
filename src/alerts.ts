@@ -77,3 +77,22 @@ export async function deliverAlert(
     [id, alert.siteId, alert.incidentId, channel, now, ok, alert.title, alert.text, error],
   );
 }
+
+/**
+ * A maintenance window silences alerts for one site or for everything, until it
+ * ends. Nothing is deleted: checks keep running and keep being recorded, so the
+ * history after the window is honest about what happened during it.
+ */
+export async function alertsPaused(
+  env: Env,
+  userId: string,
+  siteId: string,
+  now: number,
+): Promise<{ paused: boolean; until: number | null }> {
+  const row = await first<{ ends_at: number }>(
+    env,
+    "SELECT ends_at FROM maintenance WHERE user_id = ? AND (site_id IS NULL OR site_id = ?) AND starts_at <= ? AND ends_at > ? ORDER BY ends_at DESC LIMIT 1",
+    [userId, siteId, now, now],
+  );
+  return row ? { paused: true, until: row.ends_at } : { paused: false, until: null };
+}
