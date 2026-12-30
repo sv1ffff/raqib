@@ -134,19 +134,31 @@ async function route() {
 let turnstileToken = null;
 
 async function loadTurnstile(siteKey) {
-  if (!siteKey) return;
-  if (!window.turnstile) {
-    await new Promise((resolve, reject) => {
+  const node = document.getElementById("turnstile");
+  if (!siteKey || !node) return;
+  // A stub window.turnstile (some blockers and extensions define one) must not
+  // stop the real script from loading, so check for the render call itself.
+  const ready = () => typeof window.turnstile?.render === "function";
+  if (!ready()) {
+    await new Promise((resolve) => {
       const script = document.createElement("script");
       script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
       script.async = true;
       script.onload = resolve;
-      script.onerror = reject;
+      script.onerror = resolve;
       document.head.appendChild(script);
     });
+    for (let i = 0; i < 20 && !ready(); i++) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
   }
-  const node = document.getElementById("turnstile");
-  if (node && window.turnstile) {
+  if (!ready()) {
+    // The widget could not load (blocked, offline, CSP): drop the reserved space
+    // instead of leaving a gap. The server does not require the token.
+    node.style.display = "none";
+    return;
+  }
+  try {
     window.turnstile.render(node, {
       sitekey: siteKey,
       theme: "dark",
@@ -154,6 +166,8 @@ async function loadTurnstile(siteKey) {
         turnstileToken = token;
       },
     });
+  } catch {
+    node.style.display = "none";
   }
 }
 
