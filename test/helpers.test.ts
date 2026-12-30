@@ -28,6 +28,12 @@ describe("readCookie", () => {
     expect(readCookie(req, "raqib_session")).toBe("a b");
   });
 
+  it("treats a malformed escape as no session instead of throwing", () => {
+    const req = request({ cookie: "raqib_session=%E0%A4%A" });
+    expect(() => readCookie(req, "raqib_session")).not.toThrow();
+    expect(readCookie(req, "raqib_session")).toBe("%E0%A4%A");
+  });
+
 });
 
 describe("session cookies", () => {
