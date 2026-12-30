@@ -6,6 +6,15 @@ raqib checks each site on a schedule and tells you the moment something goes wro
 
 Live at **https://raqib.saiff.cyou**
 
+<p align="center">
+  <img src="docs/dashboard.png" alt="Raqib dashboard: uptime, status, incidents timeline and response time for six live sites" width="900" />
+</p>
+
+<p align="center">
+  <img src="docs/mobile.png" alt="Raqib on a phone" width="280" />
+</p>
+
+
 ## What it checks
 
 | Check | What it does | Default cadence |

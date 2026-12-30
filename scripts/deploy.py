@@ -12,7 +12,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOKEN_FILE = pathlib.Path("/home/sandbox/.vault/cloudflare-api-token-saiff-cyou-582fae/password")
 ACCOUNT_ID = "93bd355a427fed58a6abbe31101db94b"
 ZONE_ID = "db276912a608dc85e1f48073df0045ec"
-WORKER_NAME = "raqib"
+import os
+WORKER_NAME = os.environ.get("RAQIB_WORKER", "raqib")
 HOSTNAME = "raqib.saiff.cyou"
 API = "https://api.cloudflare.com/client/v4"
 SETUP_TOKEN_FILE = pathlib.Path("/tmp/setup-token")

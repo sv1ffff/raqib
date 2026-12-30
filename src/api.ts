@@ -87,6 +87,25 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       return json({ ok: true }, { headers: { "set-cookie": clearCookie() } });
     }
 
+    if (path === "/api/admin/state" && method === "GET") {
+      if (!env.SETUP_TOKEN || request.headers.get("x-setup-token") !== env.SETUP_TOKEN) {
+        return bad("forbidden", 403);
+      }
+      const users = await all<{ id: string; email: string; created_at: number }>(
+        env,
+        "SELECT id, email, created_at FROM users",
+      );
+      const sites = await all<{ name: string; user_id: string; status: string; last_http_at: number | null }>(
+        env,
+        "SELECT name, user_id, status, last_http_at FROM sites ORDER BY sort_order",
+      );
+      const settings = await all<{ user_id: string; telegram_enabled: number; telegram_chat_id: string | null }>(
+        env,
+        "SELECT user_id, telegram_enabled, telegram_chat_id FROM settings",
+      );
+      return json({ users, sites, settings });
+    }
+
     if (path === "/api/admin/run" && method === "POST") {
       if (!env.SETUP_TOKEN || request.headers.get("x-setup-token") !== env.SETUP_TOKEN) {
         return bad("forbidden", 403);
