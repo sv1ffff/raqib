@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build raqib: embed the web assets, compile the worker, bundle it into one module."""
+import base64
 import hashlib
 import json
 import pathlib
@@ -33,9 +34,17 @@ def build_assets() -> int:
         if not path.is_file():
             continue
         rel = "/" + path.relative_to(WEB).as_posix()
+        if path.suffix in {".png", ".jpg", ".jpeg", ".webp", ".ico"}:
+            entries[rel] = {
+                "type": CONTENT_TYPES.get(path.suffix, "application/octet-stream"),
+                "body": base64.b64encode(path.read_bytes()).decode("ascii"),
+                "b64": True,
+            }
+            continue
         entries[rel] = {
             "type": CONTENT_TYPES.get(path.suffix, "application/octet-stream"),
             "body": path.read_text(encoding="utf-8"),
+            "b64": False,
         }
     version = hashlib.sha1("".join(e["body"] for e in entries.values()).encode()).hexdigest()[:6] + str(int(time.time()))[-5:]
     if "/index.html" in entries:
@@ -50,10 +59,11 @@ def build_assets() -> int:
             for dep in ("./ui.js", "./api.js", "./pages.js"):
                 body = body.replace(f'from "{dep}"', f'from "{dep}?v={version}"')
             entries[module]["body"] = body
-    lines = ["export const ASSETS: Record<string, { type: string; body: string }> = {"]
+    lines = ["export const ASSETS: Record<string, { type: string; body: string; b64?: boolean }> = {"]
     for rel, entry in entries.items():
+        flag = ", b64: true" if entry.get("b64") else ""
         lines.append(
-            f"  {json.dumps(rel)}: {{ type: {json.dumps(entry['type'])}, body: {json.dumps(entry['body'])} }},"
+            f"  {json.dumps(rel)}: {{ type: {json.dumps(entry['type'])}, body: {json.dumps(entry['body'])}{flag} }},"
         )
     lines.append("};")
     (ROOT / "src" / "assets.ts").write_text("\n".join(lines) + "\n", encoding="utf-8")

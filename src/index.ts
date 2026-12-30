@@ -15,10 +15,13 @@ export default {
     const path = url.pathname === "/" ? "/index.html" : url.pathname;
     const asset = ASSETS[path] ?? (path.includes(".") ? null : ASSETS["/index.html"]);
     if (!asset) return new Response("Not found", { status: 404 });
-    return new Response(asset.body, {
+    const body = asset.b64
+      ? Uint8Array.from(atob(asset.body), (c) => c.charCodeAt(0))
+      : asset.body;
+    return new Response(body, {
       headers: {
         "content-type": asset.type,
-        "cache-control": "no-store",
+        "cache-control": path === "/og.png" ? "public, max-age=3600" : "no-store",
         "x-content-type-options": "nosniff",
       },
     });
