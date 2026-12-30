@@ -105,6 +105,10 @@ export const SCHEMA_STATEMENTS = [
     checked_at INTEGER,
     UNIQUE (site_id, url)
   )`,
+  `CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+  )`,
   `CREATE TABLE IF NOT EXISTS ssl_certs (
     site_id TEXT PRIMARY KEY,
     not_after INTEGER,

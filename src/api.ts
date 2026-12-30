@@ -13,6 +13,7 @@ import {
 } from "./auth";
 import { deliverAlert, getSettings, randomId, sendTelegram } from "./alerts";
 import { checkHttp, hostOf } from "./checks";
+import { runScheduler } from "./scheduler";
 import type { Env, Site } from "./types";
 
 const DAY = 86_400_000;
@@ -60,6 +61,11 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       if (env.SETUP_TOKEN && body.token !== env.SETUP_TOKEN) return bad("invalid setup token", 403);
       if (!body.password || body.password.length < 8) return bad("password must be at least 8 characters");
       const userId = await createUser(env, email, body.password);
+      // first owner adopts anything already monitored (a reset keeps the sites)
+      await batch(env, [
+        { sql: "UPDATE sites SET user_id = ?", params: [userId] },
+        { sql: "DELETE FROM settings WHERE user_id <> ?", params: [userId] },
+      ]);
       const sid = await createSession(env, userId, request.headers.get("user-agent"));
       return json({ ok: true }, { headers: { "set-cookie": sessionCookie(sid) } });
     }
@@ -79,6 +85,19 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
     if (path === "/api/logout" && method === "POST") {
       if (sessionId) await destroySession(env, sessionId);
       return json({ ok: true }, { headers: { "set-cookie": clearCookie() } });
+    }
+
+    if (path === "/api/admin/run" && method === "POST") {
+      if (!env.SETUP_TOKEN || request.headers.get("x-setup-token") !== env.SETUP_TOKEN) {
+        return bad("forbidden", 403);
+      }
+      try {
+        await runScheduler(env);
+        const meta = await all<{ key: string; value: string }>(env, "SELECT key, value FROM meta ORDER BY key");
+        return json({ ok: true, meta });
+      } catch (error) {
+        return json({ ok: false, error: error instanceof Error ? error.stack ?? error.message : String(error) }, { status: 500 });
+      }
     }
 
     if (path === "/api/admin/reset" && method === "POST") {

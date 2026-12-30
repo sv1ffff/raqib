@@ -90,15 +90,16 @@ export function sparkline(points, { width = 420, height = 92 } = {}) {
   let values = points.map((p) => p.v).filter((v) => Number.isFinite(v));
   let series = points;
   if (!values.length) return `<div class="chart-empty">waiting for the first checks</div>`;
-  if (values.length === 1) {
+  const single = values.length === 1;
+  if (single) {
     series = [{ t: points[0].t - 3_600_000, v: points[0].v }, points[0]];
     values = series.map((p) => p.v);
   }
   const max = Math.max(...values, 1);
   const min = Math.min(...values);
-  const span = Math.max(1, max - min);
+  const span = single ? Math.max(max, 1) : Math.max(1, max - min);
   const stepX = width / (series.length - 1);
-  const toY = (v) => height - 10 - ((v - min) / span) * (height - 26);
+  const toY = (v) => (single ? height * 0.55 : height - 10 - ((v - min) / span) * (height - 26));
   const path = series
     .map((p, i) => `${i === 0 ? "M" : "L"}${(i * stepX).toFixed(1)},${toY(p.v).toFixed(1)}`)
     .join(" ");
@@ -113,6 +114,7 @@ export function sparkline(points, { width = 420, height = 92 } = {}) {
     </defs>
     <path d="${area}" fill="url(#sparkFill)" />
     <path d="${path}" fill="none" stroke="var(--lime)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+    ${single ? `<circle cx="${width - 3}" cy="${toY(values[0]).toFixed(1)}" r="4" fill="var(--lime)" />` : ""}
   </svg>`;
 }
 
@@ -121,8 +123,10 @@ export function dotGrid(rows, { maxDots = 14 } = {}) {
   const cells = rows
     .map((row) => {
       const dots = row.results.slice(-maxDots);
-      if (!dots.length) return `<div class="dot-row"><i class="dot dot-empty"></i></div>`;
-      return `<div class="dot-row">${dots
+      const pad = new Array(Math.max(0, maxDots - dots.length)).fill(null);
+      return `<div class="dot-row">${pad
+        .map(() => `<i class="dot dot-empty"></i>`)
+        .join("")}${dots
         .map((value) => {
           const color = value === 1 ? "var(--lime)" : "var(--orange)";
           return `<i class="dot" style="background:${color}"></i>`;

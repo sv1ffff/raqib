@@ -5,6 +5,7 @@ import json
 import pathlib
 import re
 import subprocess
+import time
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -36,7 +37,7 @@ def build_assets() -> int:
             "type": CONTENT_TYPES.get(path.suffix, "application/octet-stream"),
             "body": path.read_text(encoding="utf-8"),
         }
-    version = hashlib.sha1("".join(e["body"] for e in entries.values()).encode()).hexdigest()[:8]
+    version = hashlib.sha1("".join(e["body"] for e in entries.values()).encode()).hexdigest()[:6] + str(int(time.time()))[-5:]
     if "/index.html" in entries:
         body = entries["/index.html"]["body"]
         body = body.replace('href="/styles.css"', f'href="/styles.css?v={version}"')

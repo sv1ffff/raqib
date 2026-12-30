@@ -134,7 +134,8 @@ function renderAuth(mode) {
     const errorNode = document.getElementById("auth-error");
     errorNode.textContent = "";
     try {
-      if (mode === "setup") await api.setup({ email, password });
+      const token = new URLSearchParams(location.search).get("token") ?? undefined;
+      if (mode === "setup") await api.setup({ email, password, token });
       else await api.login({ email, password });
       navigate("/", true);
     } catch (error) {

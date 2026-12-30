@@ -19,11 +19,22 @@ export async function runScheduler(env: Env): Promise<void> {
     return cache.get(userId) ?? null;
   };
 
-  await httpPass(env, now, settingsFor);
-  await sslPass(env, now, settingsFor);
-  await seoPass(env, now, settingsFor);
-  await linkPass(env, now, settingsFor);
-  await prune(env, now);
+  await mark(env, "cron_last_at", String(now));
+  const stages: [string, () => Promise<void>][] = [
+    ["http", () => httpPass(env, now, settingsFor)],
+    ["ssl", () => sslPass(env, now, settingsFor)],
+    ["seo", () => seoPass(env, now, settingsFor)],
+    ["links", () => linkPass(env, now, settingsFor)],
+    ["prune", () => prune(env, now)],
+  ];
+  for (const [name, stage] of stages) {
+    try {
+      await stage();
+      await mark(env, `cron_stage_${name}`, String(Date.now()));
+    } catch (error) {
+      await mark(env, `cron_error_${name}`, (error instanceof Error ? error.message : String(error)).slice(0, 300));
+    }
+  }
 }
 
 /* ------------------------------- uptime ------------------------------- */
@@ -374,6 +385,18 @@ async function prune(env: Env, now: number) {
   await run(env, "DELETE FROM checks WHERE kind != 'http' AND ts < ?", [now - 30 * 86_400_000]);
   await run(env, "DELETE FROM alerts WHERE ts < ?", [now - 90 * 86_400_000]);
   await run(env, "DELETE FROM sessions WHERE expires_at < ?", [now]);
+}
+
+async function mark(env: Env, key: string, value: string): Promise<void> {
+  try {
+    await run(
+      env,
+      "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [key, value],
+    );
+  } catch {
+    /* never let bookkeeping break a run */
+  }
 }
 
 /* -------------------------------- helpers ------------------------------ */

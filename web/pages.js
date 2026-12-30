@@ -234,12 +234,16 @@ export function sitePage(data) {
       ${cardHead("Certificate")}
       <div class="metrics">
         <div class="metric">
-          <span class="metric-value ${sslDays !== null && sslDays < 14 ? "accent-orange" : ""}">${sslDays === null ? "—" : sslDays + "d"}</span>
+          ${
+            sslDays === null
+              ? `<span class="metric-value metric-quiet">checking</span>`
+              : `<span class="metric-value ${sslDays < 14 ? "accent-orange" : ""}">${sslDays}d</span>`
+          }
           <span class="metric-label"><i class="tri tri-up"></i>Until expiry</span>
         </div>
       </div>
       <div class="kv">
-        <span>Issuer</span><b>${esc(ssl?.issuer ?? "—")}</b>
+        <span>Issuer</span><b>${esc(ssl?.issuer || "not reported")}</b>
         <span>Checked</span><b>${timeAgo(ssl?.checked_at)}</b>
         <span>Warning</span><b>${site.ssl_warn_days} days before</b>
       </div>

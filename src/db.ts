@@ -21,13 +21,22 @@ function clean(params: unknown[] = []): unknown[] {
 export class RaqibDB implements DurableObject {
   private ctx: DurableObjectState;
 
+  private ready = false;
+
   constructor(ctx: DurableObjectState, _env: Env) {
     this.ctx = ctx;
     ctx.blockConcurrencyWhile(async () => {
-      for (const statement of SCHEMA_STATEMENTS) {
-        this.ctx.storage.sql.exec(statement);
-      }
+      this.ensureSchema();
     });
+  }
+
+  /** CREATE IF NOT EXISTS on every fresh instance, so new tables land on deploy. */
+  private ensureSchema(): void {
+    if (this.ready) return;
+    for (const statement of SCHEMA_STATEMENTS) {
+      this.ctx.storage.sql.exec(statement);
+    }
+    this.ready = true;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -39,6 +48,7 @@ export class RaqibDB implements DurableObject {
     }
     const sql = this.ctx.storage.sql;
     try {
+      this.ensureSchema();
       if (payload.op === "all") {
         const rows = [...sql.exec(payload.sql, ...clean(payload.params))];
         return Response.json({ rows });
