@@ -1,8 +1,16 @@
 let onWrite = null;
+let onSession = null;
 
 export function onMutation(fn) {
   onWrite = fn;
 }
+
+/** Who is signed in changes on these; the cached session has to go with them. */
+export function onSessionChange(fn) {
+  onSession = fn;
+}
+
+const SESSION_PATHS = /^\/api\/(login|logout|verify|reset|setup)$/;
 
 async function req(path, options = {}) {
   const response = await fetch(path, {
@@ -19,11 +27,14 @@ async function req(path, options = {}) {
   if (!response.ok) {
     const error = new Error(data.error || `request failed (${response.status})`);
     error.status = response.status;
+    // A session the server no longer honours must not stay cached on the page.
+    if (response.status === 401 && onSession) onSession();
     throw error;
   }
   // Marking alerts as read does not change what any page shows.
   const write = (options.method ?? "GET").toUpperCase() !== "GET" && !path.startsWith("/api/alerts/read");
   if (onWrite && write) onWrite();
+  if (onSession && SESSION_PATHS.test(path.split("?")[0])) onSession();
   return data;
 }
 

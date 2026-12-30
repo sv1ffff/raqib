@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 — 2026-12-30
+
+### Fixed
+
+- Signing in, signing out and finishing a password reset left the page holding the signed-out session it had cached on load, so the router sent the person straight back to the login form: a correct password appeared to do nothing at all, with no error and the fields cleared. The cached session is now dropped whenever the signed-in user changes, and a 401 from the server drops it too.
+- The sign-in page said "Sign in to watch your sites", which reads like a streaming product. It now says what the page is for.
+
 ## 1.0.0 — 2026-12-30
 
 First public release: raqib watches the sites you run and tells you when one breaks.

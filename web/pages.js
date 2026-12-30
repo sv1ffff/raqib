@@ -447,7 +447,7 @@ export function authPage(mode, options = {}) {
           ? "Type the address you signed up with and we will email you a six digit code."
           : isReset
             ? `We sent a six digit code to ${esc(email)}. Enter it with your new password.`
-            : "Sign in to watch your sites.";
+            : "Sign in to see how your sites are doing.";
 
   const codeForm = (label, submit, extra) => `<form id="auth-form">
         <label class="field"><span>Six digit code</span><input id="auth-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required autofocus /></label>

@@ -1,4 +1,4 @@
-import { api, onMutation } from "./api.js";
+import { api, onMutation, onSessionChange } from "./api.js";
 import {
   alertsPage,
   authPage,
@@ -75,6 +75,14 @@ let routeToken = 0;
 function clearPageCache() {
   pageCache.clear();
 }
+
+/* Signing in, out, verifying or resetting changes who the page belongs to.
+   Without this the cached "nobody is signed in" answer outlives the sign-in,
+   and the router bounces the person straight back to the form. */
+onSessionChange(() => {
+  sessionCache = null;
+  pageCache.clear();
+});
 
 async function renderPage(key, fetcher, render) {
   const token = routeToken;
