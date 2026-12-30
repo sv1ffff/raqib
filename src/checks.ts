@@ -1,0 +1,438 @@
+export const USER_AGENT = "Raqib/1.0 (+https://raqib.saiff.cyou)";
+const HTTP_TIMEOUT_MS = 15000;
+const MAX_HTML_BYTES = 400_000;
+
+export type HttpResult = {
+  ok: boolean;
+  status: number | null;
+  latency: number;
+  error: string | null;
+};
+
+export async function checkHttp(url: string): Promise<HttpResult> {
+  const started = Date.now();
+  let response: Response | null = null;
+  let error: string | null = null;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      redirect: "follow",
+      headers: {
+        "user-agent": USER_AGENT,
+        accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "cache-control": "no-cache",
+      },
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      cf: { cacheTtl: 0, cacheEverything: false },
+    } as RequestInit);
+  } catch (e) {
+    error = describeError(e);
+  }
+  const latency = Date.now() - started;
+  const status = response ? response.status : null;
+  if (response?.body) {
+    try {
+      await response.body.cancel();
+    } catch {
+      /* body already consumed or locked */
+    }
+  }
+  const blocked = status === 401 || status === 403 || status === 429;
+  const ok = (status !== null && status >= 200 && status < 400) || blocked;
+  return {
+    ok,
+    status,
+    latency,
+    error: ok ? (blocked ? `http ${status} — access blocked` : null) : error ?? httpError(status),
+  };
+}
+
+function httpError(status: number | null): string | null {
+  if (status === null) return null;
+  if (status === 0) return "no response";
+  if (status >= 500) return `server error ${status}`;
+  if (status === 404) return "not found 404";
+  if (status >= 400) return `http ${status}`;
+  return null;
+}
+
+export function describeError(e: unknown): string {
+  if (e instanceof Error) {
+    if (e.name === "TimeoutError" || /timed out|timeout/i.test(e.message)) return "timeout";
+    if (/fetch failed|network|connection/i.test(e.message)) return "connection failed";
+    return e.message.slice(0, 200);
+  }
+  return String(e).slice(0, 200);
+}
+
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* SSL certificate expiry, read from public certificate transparency  */
+/* ------------------------------------------------------------------ */
+
+export type SslResult = {
+  ok: boolean;
+  notAfter: number | null;
+  issuer: string | null;
+  note: string | null;
+};
+
+export async function checkSsl(host: string): Promise<SslResult> {
+  const viaCrt = await crtSh(host);
+  if (viaCrt.ok) return viaCrt;
+  const viaSpotter = await certSpotter(host);
+  if (viaSpotter.ok) return viaSpotter;
+  return { ok: false, notAfter: null, issuer: null, note: viaCrt.note ?? viaSpotter.note ?? "unavailable" };
+}
+
+async function crtSh(host: string): Promise<SslResult> {
+  const url = `https://crt.sh/?q=${encodeURIComponent(host)}&output=json&exclude=expired`;
+  try {
+    const response = await fetch(url, {
+      headers: { "user-agent": USER_AGENT, accept: "application/json" },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!response.ok) {
+      return { ok: false, notAfter: null, issuer: null, note: `crt.sh ${response.status}` };
+    }
+    const text = await response.text();
+    const rows = JSON.parse(text) as { not_after?: string; issuer_name?: string; name_value?: string }[];
+    let best: { ts: number; issuer: string } | null = null;
+    for (const row of rows) {
+      if (!row.not_after) continue;
+      const names = (row.name_value ?? "").toLowerCase();
+      if (names && !names.split("\n").some((n) => n.trim() === host || n.trim() === `*.${host}`)) {
+        continue;
+      }
+      const ts = Date.parse(row.not_after);
+      if (!Number.isFinite(ts)) continue;
+      if (!best || ts > best.ts) best = { ts, issuer: row.issuer_name ?? "" };
+    }
+    if (!best) return { ok: false, notAfter: null, issuer: null, note: "no certificate found" };
+    return { ok: true, notAfter: best.ts, issuer: cleanIssuer(best.issuer), note: null };
+  } catch (e) {
+    return { ok: false, notAfter: null, issuer: null, note: describeError(e) };
+  }
+}
+
+async function certSpotter(host: string): Promise<SslResult> {
+  const url = `https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(host)}&include_subdomains=false&expand=dns_names`;
+  try {
+    const response = await fetch(url, {
+      headers: { "user-agent": USER_AGENT, accept: "application/json" },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!response.ok) {
+      return { ok: false, notAfter: null, issuer: null, note: `certspotter ${response.status}` };
+    }
+    const rows = (await response.json()) as { not_after?: string; issuer?: { name?: string } }[];
+    let best: { ts: number; issuer: string } | null = null;
+    for (const row of rows) {
+      if (!row.not_after) continue;
+      const ts = Date.parse(row.not_after);
+      if (!Number.isFinite(ts)) continue;
+      if (!best || ts > best.ts) best = { ts, issuer: row.issuer?.name ?? "" };
+    }
+    if (!best) return { ok: false, notAfter: null, issuer: null, note: "no certificate found" };
+    return { ok: true, notAfter: best.ts, issuer: cleanIssuer(best.issuer), note: null };
+  } catch (e) {
+    return { ok: false, notAfter: null, issuer: null, note: describeError(e) };
+  }
+}
+
+function cleanIssuer(raw: string): string {
+  const cn = /CN=([^,]+)/.exec(raw);
+  if (cn) return cn[1].trim();
+  const org = /O=([^,]+)/.exec(raw);
+  if (org) return org[1].trim();
+  return raw.split("\n")[0].slice(0, 60);
+}
+
+/* ------------------------------------------------------------------ */
+/* SEO audit                                                          */
+/* ------------------------------------------------------------------ */
+
+export type SeoIssue = { id: string; severity: "high" | "medium" | "low"; message: string };
+
+export type SeoReport = {
+  ok: boolean;
+  score: number;
+  title: string | null;
+  description: string | null;
+  canonical: string | null;
+  robots: string | null;
+  lang: string | null;
+  h1: number;
+  images: number;
+  imagesMissingAlt: number;
+  ogImage: boolean;
+  robotsTxt: boolean;
+  sitemapUrls: number;
+  words: number;
+  issues: SeoIssue[];
+  error: string | null;
+};
+
+export async function auditSeo(siteUrl: string): Promise<SeoReport> {
+  const empty: SeoReport = {
+    ok: false,
+    score: 0,
+    title: null,
+    description: null,
+    canonical: null,
+    robots: null,
+    lang: null,
+    h1: 0,
+    images: 0,
+    imagesMissingAlt: 0,
+    ogImage: false,
+    robotsTxt: false,
+    sitemapUrls: 0,
+    words: 0,
+    issues: [],
+    error: null,
+  };
+
+  let html = "";
+  try {
+    const response = await fetch(siteUrl, {
+      redirect: "follow",
+      headers: { "user-agent": USER_AGENT, accept: "text/html" },
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      cf: { cacheTtl: 0 },
+    } as RequestInit);
+    if (!response.ok) {
+      return { ...empty, error: `http ${response.status}` };
+    }
+    const reader = response.body?.getReader();
+    if (!reader) return { ...empty, error: "empty body" };
+    const decoder = new TextDecoder();
+    let size = 0;
+    while (size < MAX_HTML_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      html += decoder.decode(value, { stream: true });
+    }
+    try {
+      await reader.cancel();
+    } catch {
+      /* already closed */
+    }
+  } catch (e) {
+    return { ...empty, error: describeError(e) };
+  }
+
+  const head = html.slice(0, MAX_HTML_BYTES);
+  const title = matchText(head, /<title[^>]*>([\s\S]*?)<\/title>/i);
+  const description = matchAttr(head, /<meta[^>]+name=["']description["'][^>]*>/i, "content");
+  const canonical = matchAttr(head, /<link[^>]+rel=["']canonical["'][^>]*>/i, "href");
+  const robots = matchAttr(head, /<meta[^>]+name=["']robots["'][^>]*>/i, "content");
+  const lang = matchAttr(head, /<html[^>]*>/i, "lang");
+  const h1 = (head.match(/<h1[\s>]/gi) ?? []).length;
+  const imgTags = head.match(/<img\b[^>]*>/gi) ?? [];
+  const imagesMissingAlt = imgTags.filter((tag) => !/\balt\s*=/.test(tag)).length;
+  const ogImage = /<meta[^>]+property=["']og:image["']/i.test(head);
+  const bodyText = head
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = bodyText ? bodyText.split(" ").length : 0;
+
+  const issues: SeoIssue[] = [];
+  let score = 100;
+  const penalize = (points: number, id: string, severity: SeoIssue["severity"], message: string) => {
+    score -= points;
+    issues.push({ id, severity, message });
+  };
+
+  if (!title) penalize(20, "title", "high", "No page title");
+  else if (title.length < 15) penalize(8, "title-short", "medium", `Title is short (${title.length} chars)`);
+  else if (title.length > 65) penalize(5, "title-long", "low", `Title is long (${title.length} chars)`);
+
+  if (!description) penalize(15, "description", "high", "No meta description");
+  else if (description.length < 50) penalize(5, "description-short", "low", "Meta description is short");
+  else if (description.length > 170) penalize(4, "description-long", "low", "Meta description is long");
+
+  if (h1 === 0) penalize(10, "h1-missing", "medium", "No H1 heading");
+  else if (h1 > 1) penalize(5, "h1-multiple", "low", `${h1} H1 headings`);
+
+  if (robots && /noindex/i.test(robots)) penalize(40, "noindex", "high", "Page is marked noindex");
+  if (!canonical) penalize(5, "canonical", "low", "No canonical link");
+  if (!ogImage) penalize(4, "og-image", "low", "No og:image for link previews");
+  if (!lang) penalize(3, "lang", "low", "No lang attribute on <html>");
+  if (words < 120) penalize(6, "thin", "medium", `Thin content (${words} words)`);
+  if (imagesMissingAlt > 0)
+    penalize(Math.min(6, imagesMissingAlt), "img-alt", "low", `${imagesMissingAlt} images without alt text`);
+
+  const origin = new URL(siteUrl).origin;
+  let robotsTxt = false;
+  let sitemapUrls = 0;
+  try {
+    const robotsRes = await fetch(`${origin}/robots.txt`, {
+      headers: { "user-agent": USER_AGENT },
+      signal: AbortSignal.timeout(8000),
+      cf: { cacheTtl: 0 },
+    } as RequestInit);
+    if (robotsRes.ok) {
+      const text = (await robotsRes.text()).slice(0, 20_000);
+      robotsTxt = /user-agent:/i.test(text);
+      const sitemapLine = /sitemap:\s*(\S+)/i.exec(text);
+      const sitemapUrl = sitemapLine ? sitemapLine[1] : `${origin}/sitemap.xml`;
+      sitemapUrls = await countSitemap(sitemapUrl);
+    } else {
+      await robotsRes.body?.cancel();
+    }
+  } catch {
+    robotsTxt = false;
+  }
+  if (!robotsTxt) penalize(4, "robots", "low", "robots.txt missing");
+  if (sitemapUrls === 0) {
+    sitemapUrls = await countSitemap(`${origin}/sitemap.xml`);
+  }
+  if (sitemapUrls === 0) penalize(8, "sitemap", "medium", "No sitemap URLs found");
+
+  return {
+    ok: true,
+    score: Math.max(0, Math.min(100, score)),
+    title: title ? decodeEntities(title).slice(0, 120) : null,
+    description: description ? decodeEntities(description).slice(0, 200) : null,
+    canonical,
+    robots,
+    lang,
+    h1,
+    images: imgTags.length,
+    imagesMissingAlt,
+    ogImage,
+    robotsTxt,
+    sitemapUrls,
+    words,
+    issues,
+    error: null,
+  };
+}
+
+async function countSitemap(url: string): Promise<number> {
+  try {
+    const response = await fetch(url, {
+      headers: { "user-agent": USER_AGENT },
+      signal: AbortSignal.timeout(8000),
+      cf: { cacheTtl: 0 },
+    } as RequestInit);
+    if (!response.ok) {
+      await response.body?.cancel();
+      return 0;
+    }
+    const text = (await response.text()).slice(0, 200_000);
+    const locs = text.match(/<loc>/gi) ?? [];
+    return locs.length;
+  } catch {
+    return 0;
+  }
+}
+
+function matchText(html: string, re: RegExp): string | null {
+  const m = re.exec(html);
+  return m ? m[1].replace(/\s+/g, " ").trim() : null;
+}
+
+function matchAttr(html: string, tagRe: RegExp, attr: string): string | null {
+  const tag = tagRe.exec(html);
+  if (!tag) return null;
+  const attrRe = new RegExp(`${attr}\\s*=\\s*["']([^"']*)["']`, "i");
+  const m = attrRe.exec(tag[0]);
+  return m ? m[1].trim() : null;
+}
+
+function decodeEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ");
+}
+
+/* ------------------------------------------------------------------ */
+/* Link crawler                                                       */
+/* ------------------------------------------------------------------ */
+
+export async function extractLinks(siteUrl: string): Promise<string[]> {
+  let html = "";
+  try {
+    const response = await fetch(siteUrl, {
+      redirect: "follow",
+      headers: { "user-agent": USER_AGENT, accept: "text/html" },
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      cf: { cacheTtl: 0 },
+    } as RequestInit);
+    if (!response.ok) {
+      await response.body?.cancel();
+      return [];
+    }
+    html = (await response.text()).slice(0, MAX_HTML_BYTES);
+  } catch {
+    return [];
+  }
+  const base = new URL(siteUrl);
+  const found = new Set<string>();
+  const re = /<a\b[^>]*href\s*=\s*["']([^"'#]+)["']/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(html))) {
+    const raw = match[1].trim();
+    if (!raw || raw.startsWith("#")) continue;
+    if (/^(mailto:|tel:|javascript:|data:|whatsapp:)/i.test(raw)) continue;
+    let url: URL;
+    try {
+      url = new URL(raw, base);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    if (url.hostname !== base.hostname) continue;
+    url.hash = "";
+    const normalized = url.toString().replace(/\/$/, "");
+    if (normalized === siteUrl.replace(/\/$/, "")) continue;
+    if (/\.(png|jpe?g|gif|svg|webp|avif|ico|pdf|zip|mp4|mp3|css|js|json|xml|txt)$/i.test(url.pathname)) {
+      continue;
+    }
+    found.add(normalized);
+    if (found.size >= 60) break;
+  }
+  return [...found];
+}
+
+export async function checkLink(url: string): Promise<{ status: number | null; ok: boolean; note: string | null }> {
+  const attempt = async (method: string) => {
+    const response = await fetch(url, {
+      method,
+      redirect: "follow",
+      headers: { "user-agent": USER_AGENT, accept: "*/*" },
+      signal: AbortSignal.timeout(12000),
+      cf: { cacheTtl: 0 },
+    } as RequestInit);
+    await response.body?.cancel();
+    return response.status;
+  };
+  try {
+    let status = await attempt("HEAD");
+    if (status === 405 || status === 403 || status === 501) {
+      status = await attempt("GET");
+    }
+    const blocked = status === 401 || status === 403 || status === 429;
+    const ok = blocked || (status >= 200 && status < 400);
+    return { status, ok, note: blocked ? "blocked" : null };
+  } catch (e) {
+    return { status: null, ok: false, note: describeError(e) };
+  }
+}

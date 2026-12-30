@@ -1,0 +1,401 @@
+import { all, batch, first, run } from "./db";
+import { auditSeo, checkHttp, checkLink, checkSsl, extractLinks, hostOf } from "./checks";
+import { deliverAlert, getSettings, randomId, type Settings } from "./alerts";
+import type { Env, Incident, Site } from "./types";
+
+const SLOW_MS = 4000;
+const HTTP_BATCH = 8;
+const SSL_BATCH = 3;
+const SEO_BATCH = 1;
+const LINK_BATCH = 8;
+
+type SettingsLookup = (userId: string) => Promise<Settings | null>;
+
+export async function runScheduler(env: Env): Promise<void> {
+  const now = Date.now();
+  const cache = new Map<string, Settings | null>();
+  const settingsFor: SettingsLookup = async (userId) => {
+    if (!cache.has(userId)) cache.set(userId, await getSettings(env, userId));
+    return cache.get(userId) ?? null;
+  };
+
+  await httpPass(env, now, settingsFor);
+  await sslPass(env, now, settingsFor);
+  await seoPass(env, now, settingsFor);
+  await linkPass(env, now, settingsFor);
+  await prune(env, now);
+}
+
+/* ------------------------------- uptime ------------------------------- */
+
+async function httpPass(env: Env, now: number, settingsFor: SettingsLookup) {
+  const due = await all<Site>(
+    env,
+    "SELECT * FROM sites WHERE enabled = 1 AND next_http_at <= ? ORDER BY next_http_at LIMIT ?",
+    [now, HTTP_BATCH],
+  );
+
+  for (const site of due) {
+    const result = await checkHttp(site.url);
+    const slow = result.ok && result.latency > SLOW_MS;
+    const status = !result.ok ? "down" : slow ? "slow" : "up";
+    const statusChanged = site.status !== status;
+    const next = Date.now() + Math.max(1, site.interval_minutes) * 60_000;
+
+    await batch(env, [
+      {
+        sql: "INSERT INTO checks (site_id, kind, ts, ok, status_code, latency_ms, detail) VALUES (?, 'http', ?, ?, ?, ?, ?)",
+        params: [
+          site.id,
+          Date.now(),
+          result.ok ? 1 : 0,
+          result.status,
+          result.latency,
+          result.error,
+        ],
+      },
+      {
+        sql: "UPDATE sites SET last_http_at = ?, last_status_code = ?, last_latency_ms = ?, last_error = ?, status = ?, status_since = ?, next_http_at = ? WHERE id = ?",
+        params: [
+          Date.now(),
+          result.status,
+          result.latency,
+          result.error,
+          status,
+          statusChanged ? Date.now() : site.status_since ?? Date.now(),
+          next,
+          site.id,
+        ],
+      },
+    ]);
+
+    const settings = await settingsFor(site.user_id);
+
+    if (!result.ok) {
+      const existing = await first<Incident>(
+        env,
+        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'down' AND resolved_at IS NULL",
+        [site.id],
+      );
+      if (!existing) {
+        const id = randomId("inc_");
+        const summary = result.error ?? `HTTP ${result.status}`;
+        await run(
+          env,
+          "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'down', 'critical', ?, ?, ?)",
+          [id, site.id, summary, Date.now(), JSON.stringify({ status: result.status })],
+        );
+        await deliverAlert(env, settings, {
+          siteId: site.id,
+          incidentId: id,
+          title: `${site.name} is down`,
+          text: `🔴 <b>${escapeHtml(site.name)}</b> is down\n${site.url}\n${escapeHtml(summary)} · ${timeLabel(Date.now())}`,
+        });
+      }
+    } else {
+      const open = await first<Incident>(
+        env,
+        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'down' AND resolved_at IS NULL",
+        [site.id],
+      );
+      if (open) {
+        await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
+        if (!settings || settings.notify_resolved) {
+          await deliverAlert(env, settings, {
+            siteId: site.id,
+            incidentId: open.id,
+            title: `${site.name} is back up`,
+            text: `🟢 <b>${escapeHtml(site.name)}</b> is back up after ${durationLabel(Date.now() - open.started_at)}`,
+          });
+        }
+      }
+    }
+
+    if (slow) {
+      const open = await first<Incident>(
+        env,
+        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'slow' AND resolved_at IS NULL",
+        [site.id],
+      );
+      if (!open) {
+        const id = randomId("inc_");
+        await run(
+          env,
+          "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'slow', 'warning', ?, ?, ?)",
+          [
+            id,
+            site.id,
+            `Responding in ${result.latency} ms`,
+            Date.now(),
+            JSON.stringify({ latency: result.latency }),
+          ],
+        );
+        await deliverAlert(env, settings, {
+          siteId: site.id,
+          incidentId: id,
+          title: `${site.name} is slow`,
+          text: `🟠 <b>${escapeHtml(site.name)}</b> is slow\n${site.url}\n${result.latency} ms (threshold ${SLOW_MS} ms)`,
+        });
+      }
+    } else if (result.ok) {
+      const open = await first<Incident>(
+        env,
+        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'slow' AND resolved_at IS NULL",
+        [site.id],
+      );
+      if (open) {
+        await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
+      }
+    }
+  }
+}
+
+/* --------------------------------- SSL -------------------------------- */
+
+async function sslPass(env: Env, now: number, settingsFor: SettingsLookup) {
+  const due = await all<Site>(
+    env,
+    "SELECT * FROM sites WHERE enabled = 1 AND next_ssl_at <= ? ORDER BY next_ssl_at LIMIT ?",
+    [now, SSL_BATCH],
+  );
+
+  for (const site of due) {
+    const host = hostOf(site.url);
+    const result = await checkSsl(host);
+    const next = Date.now() + 12 * 3_600_000;
+    await run(env, "UPDATE sites SET next_ssl_at = ? WHERE id = ?", [next, site.id]);
+
+    if (!result.ok || result.notAfter === null) {
+      await run(
+        env,
+        "INSERT INTO ssl_certs (site_id, not_after, issuer, checked_at, ok, note) VALUES (?, NULL, NULL, ?, 0, ?) ON CONFLICT(site_id) DO UPDATE SET checked_at = excluded.checked_at, ok = 0, note = excluded.note",
+        [site.id, Date.now(), result.note ?? "unavailable"],
+      );
+      continue;
+    }
+
+    await run(
+      env,
+      "INSERT INTO ssl_certs (site_id, not_after, issuer, checked_at, ok, note) VALUES (?, ?, ?, ?, 1, NULL) ON CONFLICT(site_id) DO UPDATE SET not_after = excluded.not_after, issuer = excluded.issuer, checked_at = excluded.checked_at, ok = 1, note = NULL",
+      [site.id, result.notAfter, result.issuer, Date.now()],
+    );
+    await run(
+      env,
+      "INSERT INTO checks (site_id, kind, ts, ok, status_code, latency_ms, detail) VALUES (?, 'ssl', ?, 1, NULL, NULL, ?)",
+      [site.id, Date.now(), JSON.stringify({ notAfter: result.notAfter, issuer: result.issuer })],
+    );
+
+    const daysLeft = Math.floor((result.notAfter - Date.now()) / 86_400_000);
+    const settings = await settingsFor(site.user_id);
+    const open = await first<Incident>(
+      env,
+      "SELECT * FROM incidents WHERE site_id = ? AND kind = 'ssl' AND resolved_at IS NULL",
+      [site.id],
+    );
+
+    if (daysLeft <= site.ssl_warn_days) {
+      if (!open) {
+        const id = randomId("inc_");
+        await run(
+          env,
+          "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'ssl', 'warning', ?, ?, ?)",
+          [
+            id,
+            site.id,
+            daysLeft <= 0 ? "Certificate expired" : `Certificate expires in ${daysLeft} days`,
+            Date.now(),
+            JSON.stringify({ notAfter: result.notAfter }),
+          ],
+        );
+        await deliverAlert(env, settings, {
+          siteId: site.id,
+          incidentId: id,
+          title: `${site.name} certificate ${daysLeft <= 0 ? "expired" : "expiring"}`,
+          text:
+            daysLeft <= 0
+              ? `🟣 <b>${escapeHtml(site.name)}</b> certificate has expired`
+              : `🟣 <b>${escapeHtml(site.name)}</b> certificate expires in ${daysLeft} days\n${host}`,
+        });
+      }
+    } else if (open) {
+      await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
+    }
+  }
+}
+
+/* --------------------------------- SEO -------------------------------- */
+
+async function seoPass(env: Env, now: number, settingsFor: SettingsLookup) {
+  const due = await all<Site>(
+    env,
+    "SELECT * FROM sites WHERE enabled = 1 AND next_seo_at <= ? ORDER BY next_seo_at LIMIT ?",
+    [now, SEO_BATCH],
+  );
+
+  for (const site of due) {
+    const report = await auditSeo(site.url);
+    const next = Date.now() + 6 * 3_600_000;
+    await run(env, "UPDATE sites SET next_seo_at = ? WHERE id = ?", [next, site.id]);
+    if (!report.ok) continue;
+
+    const previous = await first<{ score: number; data: string }>(
+      env,
+      "SELECT score, data FROM seo_snapshots WHERE site_id = ? ORDER BY ts DESC LIMIT 1",
+      [site.id],
+    );
+
+    await run(
+      env,
+      "INSERT INTO seo_snapshots (site_id, ts, score, issues, data) VALUES (?, ?, ?, ?, ?)",
+      [site.id, Date.now(), report.score, JSON.stringify(report.issues), JSON.stringify(report)],
+    );
+    await run(
+      env,
+      "INSERT INTO checks (site_id, kind, ts, ok, status_code, latency_ms, detail) VALUES (?, 'seo', ?, 1, NULL, NULL, ?)",
+      [site.id, Date.now(), JSON.stringify({ score: report.score })],
+    );
+
+    const settings = await settingsFor(site.user_id);
+    const open = await first<Incident>(
+      env,
+      "SELECT * FROM incidents WHERE site_id = ? AND kind = 'seo' AND resolved_at IS NULL",
+      [site.id],
+    );
+    const previousScore = previous?.score ?? null;
+    const dropped = previousScore !== null && report.score < previousScore - 10;
+    const hasHigh = report.issues.some((issue) => issue.severity === "high");
+
+    if ((dropped || (hasHigh && previousScore !== null)) && !open) {
+      const id = randomId("inc_");
+      const summary = dropped
+        ? `SEO score dropped from ${previousScore} to ${report.score}`
+        : report.issues.find((issue) => issue.severity === "high")?.message ?? "SEO problem found";
+      await run(
+        env,
+        "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'seo', 'warning', ?, ?, ?)",
+        [id, site.id, summary, Date.now(), JSON.stringify({ score: report.score })],
+      );
+      await deliverAlert(env, settings, {
+        siteId: site.id,
+        incidentId: id,
+        title: `${site.name} SEO dropped`,
+        text: `🟡 <b>${escapeHtml(site.name)}</b> SEO\n${escapeHtml(summary)}`,
+      });
+    } else if (open && !dropped && !hasHigh) {
+      await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
+    }
+  }
+}
+
+/* ------------------------------ link crawl ----------------------------- */
+
+async function linkPass(env: Env, now: number, settingsFor: SettingsLookup) {
+  const crawlDue = await all<Site>(
+    env,
+    "SELECT * FROM sites WHERE enabled = 1 AND next_links_at <= ? ORDER BY next_links_at LIMIT 2",
+    [now],
+  );
+
+  for (const site of crawlDue) {
+    const links = await extractLinks(site.url);
+    await run(env, "DELETE FROM links WHERE site_id = ?", [site.id]);
+    for (const url of links) {
+      await run(
+        env,
+        "INSERT OR IGNORE INTO links (site_id, url, status, found_on) VALUES (?, ?, 'pending', ?)",
+        [site.id, url, site.url],
+      );
+    }
+    await run(env, "UPDATE sites SET next_links_at = ? WHERE id = ?", [Date.now() + 86_400_000, site.id]);
+  }
+
+  const pending = await all<{ id: number; site_id: string; url: string }>(
+    env,
+    "SELECT id, site_id, url FROM links WHERE status = 'pending' ORDER BY id LIMIT ?",
+    [LINK_BATCH],
+  );
+
+  for (const link of pending) {
+    const result = await checkLink(link.url);
+    await run(
+      env,
+      "UPDATE links SET status = ?, http_status = ?, ok = ?, checked_at = ? WHERE id = ?",
+      [result.ok ? "ok" : "broken", result.status, result.ok ? 1 : 0, Date.now(), link.id],
+    );
+  }
+
+  if (pending.length > 0) {
+    const sites = [...new Set(pending.map((link) => link.site_id))];
+    for (const siteId of sites) {
+      const site = await first<Site>(env, "SELECT * FROM sites WHERE id = ?", [siteId]);
+      if (!site) continue;
+      const broken = await all<{ url: string; http_status: number | null }>(
+        env,
+        "SELECT url, http_status FROM links WHERE site_id = ? AND status = 'broken' LIMIT 20",
+        [siteId],
+      );
+      const open = await first<Incident>(
+        env,
+        "SELECT * FROM incidents WHERE site_id = ? AND kind = 'links' AND resolved_at IS NULL",
+        [siteId],
+      );
+      if (broken.length > 0 && !open) {
+        const id = randomId("inc_");
+        await run(
+          env,
+          "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'links', 'warning', ?, ?, ?)",
+          [
+            id,
+            siteId,
+            `${broken.length} broken link${broken.length === 1 ? "" : "s"}`,
+            Date.now(),
+            JSON.stringify({ broken: broken.slice(0, 5) }),
+          ],
+        );
+        const settings = await settingsFor(site.user_id);
+        await deliverAlert(env, settings, {
+          siteId,
+          incidentId: id,
+          title: `${site.name} has broken links`,
+          text: `🟠 <b>${escapeHtml(site.name)}</b> has ${broken.length} broken link${broken.length === 1 ? "" : "s"}\n${escapeHtml(broken[0].url)}`,
+        });
+      } else if (broken.length === 0 && open) {
+        await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
+      }
+    }
+  }
+}
+
+/* -------------------------------- pruning ------------------------------ */
+
+async function prune(env: Env, now: number) {
+  if (now % 3_600_000 > 120_000) return; // once an hour, in the first couple of minutes
+  await run(env, "DELETE FROM checks WHERE kind = 'http' AND ts < ?", [now - 7 * 86_400_000]);
+  await run(env, "DELETE FROM checks WHERE kind != 'http' AND ts < ?", [now - 30 * 86_400_000]);
+  await run(env, "DELETE FROM alerts WHERE ts < ?", [now - 90 * 86_400_000]);
+  await run(env, "DELETE FROM sessions WHERE expires_at < ?", [now]);
+}
+
+/* -------------------------------- helpers ------------------------------ */
+
+export function escapeHtml(input: string): string {
+  return input.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+export function timeLabel(ts: number): string {
+  return new Date(ts).toLocaleTimeString("en-GB", {
+    timeZone: "Africa/Cairo",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function durationLabel(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours < 24) return rest ? `${hours}h ${rest}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ${hours % 24}h`;
+}

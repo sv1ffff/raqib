@@ -1,0 +1,587 @@
+import { all, batch, first, run } from "./db";
+import {
+  clearCookie,
+  createSession,
+  createUser,
+  destroySession,
+  purgeExpiredSessions,
+  readCookie,
+  sessionCookie,
+  sessionUser,
+  userCount,
+  verifyLogin,
+} from "./auth";
+import { deliverAlert, getSettings, randomId, sendTelegram } from "./alerts";
+import { checkHttp, hostOf } from "./checks";
+import type { Env, Site } from "./types";
+
+const DAY = 86_400_000;
+
+function json(data: unknown, init: ResponseInit = {}): Response {
+  return new Response(JSON.stringify(data), {
+    ...init,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...(init.headers ?? {}),
+    },
+  });
+}
+
+function bad(message: string, status = 400): Response {
+  return json({ error: message }, { status });
+}
+
+type Ctx = { env: Env; request: Request; url: URL; user: { id: string; email: string } | null };
+
+export async function handleApi(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, "");
+  const method = request.method;
+  const sessionId = readCookie(request, "raqib_session");
+  const user = await sessionUser(env, sessionId);
+  const context: Ctx = { env, request, url, user };
+
+  try {
+    if (path === "/api/health") return json({ ok: true, service: "raqib", ts: Date.now() });
+
+    if (path === "/api/setup/status" && method === "GET") {
+      const count = await userCount(env);
+      return json({ needsSetup: count === 0, ownerEmail: env.OWNER_EMAIL ?? "santadisx@gmail.com" });
+    }
+
+    if (path === "/api/setup" && method === "POST") {
+      const body = (await request.json()) as { email?: string; password?: string; token?: string };
+      const count = await userCount(env);
+      if (count > 0) return bad("already set up", 409);
+      const email = (body.email ?? "").trim().toLowerCase();
+      const ownerEmail = (env.OWNER_EMAIL ?? "santadisx@gmail.com").toLowerCase();
+      if (email !== ownerEmail) return bad("this instance belongs to another owner", 403);
+      if (env.SETUP_TOKEN && body.token !== env.SETUP_TOKEN) return bad("invalid setup token", 403);
+      if (!body.password || body.password.length < 8) return bad("password must be at least 8 characters");
+      const userId = await createUser(env, email, body.password);
+      const sid = await createSession(env, userId, request.headers.get("user-agent"));
+      return json({ ok: true }, { headers: { "set-cookie": sessionCookie(sid) } });
+    }
+
+    if (path === "/api/login" && method === "POST") {
+      const body = (await request.json()) as { email?: string; password?: string };
+      if (!body.email || !body.password) return bad("email and password required");
+      const result = await verifyLogin(env, body.email, body.password);
+      if (!result.ok) {
+        return bad(result.reason === "locked" ? "too many attempts, try again in 15 minutes" : "wrong email or password", 401);
+      }
+      const sid = await createSession(env, result.userId, request.headers.get("user-agent"));
+      ctx.waitUntil(purgeExpiredSessions(env));
+      return json({ ok: true }, { headers: { "set-cookie": sessionCookie(sid) } });
+    }
+
+    if (path === "/api/logout" && method === "POST") {
+      if (sessionId) await destroySession(env, sessionId);
+      return json({ ok: true }, { headers: { "set-cookie": clearCookie() } });
+    }
+
+    if (path === "/api/admin/reset" && method === "POST") {
+      if (!env.SETUP_TOKEN || request.headers.get("x-setup-token") !== env.SETUP_TOKEN) {
+        return bad("forbidden", 403);
+      }
+      await batch(env, [{ sql: "DELETE FROM sessions" }, { sql: "DELETE FROM users" }]);
+      return json({ ok: true });
+    }
+
+    if (path === "/api/me" && method === "GET") {
+      return json({ user });
+    }
+
+    if (!user) return bad("unauthorized", 401);
+
+    /* ------------------------------ overview ------------------------------ */
+    if (path === "/api/overview" && method === "GET") {
+      return json(await overview(env, user.id));
+    }
+
+    /* -------------------------------- sites ------------------------------- */
+    if (path === "/api/sites" && method === "GET") {
+      const sites = await all<Site>(env, "SELECT * FROM sites WHERE user_id = ? ORDER BY sort_order, created_at", [user.id]);
+      return json({ sites });
+    }
+
+    if (path === "/api/sites" && method === "POST") {
+      const body = (await request.json()) as { url?: string; name?: string };
+      const normalized = normalizeUrl(body.url ?? "");
+      if (!normalized) return bad("enter a valid address");
+      const existing = await first<{ id: string }>(env, "SELECT id FROM sites WHERE user_id = ? AND url = ?", [
+        user.id,
+        normalized,
+      ]);
+      if (existing) return bad("this site is already in the list", 409);
+      const id = randomId("sit_");
+      const now = Date.now();
+      const name = (body.name ?? "").trim() || hostOf(normalized);
+      const maxOrder = await first<{ m: number }>(env, "SELECT COALESCE(MAX(sort_order), 0) AS m FROM sites WHERE user_id = ?", [user.id]);
+      await run(
+        env,
+        "INSERT INTO sites (id, user_id, name, url, enabled, interval_minutes, ssl_warn_days, next_http_at, next_ssl_at, next_seo_at, next_links_at, status, sort_order, created_at) VALUES (?, ?, ?, ?, 1, 5, 14, ?, ?, ?, ?, 'unknown', ?, ?)",
+        [id, user.id, name, normalized, now, now + 30_000, now + 60_000, now + 90_000, (maxOrder?.m ?? 0) + 1, now],
+      );
+      const result = await checkHttp(normalized);
+      await batch(env, [
+        {
+          sql: "INSERT INTO checks (site_id, kind, ts, ok, status_code, latency_ms, detail) VALUES (?, 'http', ?, ?, ?, ?, ?)",
+          params: [id, Date.now(), result.ok ? 1 : 0, result.status, result.latency, result.error],
+        },
+        {
+          sql: "UPDATE sites SET status = ?, status_since = ?, last_http_at = ?, last_status_code = ?, last_latency_ms = ?, last_error = ? WHERE id = ?",
+          params: [result.ok ? "up" : "down", Date.now(), Date.now(), result.status, result.latency, result.error, id],
+        },
+      ]);
+      const site = await first<Site>(env, "SELECT * FROM sites WHERE id = ?", [id]);
+      return json({ site, firstCheck: result }, { status: 201 });
+    }
+
+    const siteMatch = /^\/api\/sites\/([^/]+)(?:\/(check))?$/.exec(path);
+    if (siteMatch) {
+      const siteId = siteMatch[1];
+      const site = await first<Site>(env, "SELECT * FROM sites WHERE id = ? AND user_id = ?", [siteId, user.id]);
+      if (!site) return bad("site not found", 404);
+
+      if (method === "GET" && !siteMatch[2]) {
+        return json(await siteDetail(env, site));
+      }
+
+      if (method === "PATCH" && !siteMatch[2]) {
+        const body = (await request.json()) as Partial<{
+          name: string;
+          enabled: boolean;
+          interval_minutes: number;
+          ssl_warn_days: number;
+        }>;
+        const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : site.name;
+        const enabled = typeof body.enabled === "boolean" ? (body.enabled ? 1 : 0) : site.enabled;
+        const interval = clamp(Number(body.interval_minutes ?? site.interval_minutes), 1, 1440);
+        const sslWarn = clamp(Number(body.ssl_warn_days ?? site.ssl_warn_days), 1, 90);
+        await run(env, "UPDATE sites SET name = ?, enabled = ?, interval_minutes = ?, ssl_warn_days = ? WHERE id = ?", [
+          name,
+          enabled,
+          interval,
+          sslWarn,
+          siteId,
+        ]);
+        const updated = await first<Site>(env, "SELECT * FROM sites WHERE id = ?", [siteId]);
+        return json({ site: updated });
+      }
+
+      if (method === "DELETE" && !siteMatch[2]) {
+        await batch(env, [
+          { sql: "DELETE FROM checks WHERE site_id = ?", params: [siteId] },
+          { sql: "DELETE FROM incidents WHERE site_id = ?", params: [siteId] },
+          { sql: "DELETE FROM seo_snapshots WHERE site_id = ?", params: [siteId] },
+          { sql: "DELETE FROM links WHERE site_id = ?", params: [siteId] },
+          { sql: "DELETE FROM ssl_certs WHERE site_id = ?", params: [siteId] },
+          { sql: "DELETE FROM sites WHERE id = ?", params: [siteId] },
+        ]);
+        return json({ ok: true });
+      }
+
+      if (method === "POST" && siteMatch[2] === "check") {
+        const kind = url.searchParams.get("kind") ?? "http";
+        const now = Date.now();
+        if (kind === "http") {
+          const result = await checkHttp(site.url);
+          await batch(env, [
+            {
+              sql: "INSERT INTO checks (site_id, kind, ts, ok, status_code, latency_ms, detail) VALUES (?, 'http', ?, ?, ?, ?, ?)",
+              params: [siteId, Date.now(), result.ok ? 1 : 0, result.status, result.latency, result.error],
+            },
+            {
+              sql: "UPDATE sites SET status = ?, status_since = ?, last_http_at = ?, last_status_code = ?, last_latency_ms = ?, last_error = ?, next_http_at = ? WHERE id = ?",
+              params: [
+                result.ok ? "up" : "down",
+                site.status === (result.ok ? "up" : "down") ? site.status_since ?? Date.now() : Date.now(),
+                Date.now(),
+                result.status,
+                result.latency,
+                result.error,
+                Date.now() + site.interval_minutes * 60_000,
+                siteId,
+              ],
+            },
+          ]);
+          return json({ ran: "http", result });
+        }
+        const column = kind === "ssl" ? "next_ssl_at" : kind === "seo" ? "next_seo_at" : "next_links_at";
+        await run(env, `UPDATE sites SET ${column} = ? WHERE id = ?`, [now, siteId]);
+        return json({ queued: kind });
+      }
+    }
+
+    /* -------------------------------- alerts ------------------------------ */
+    if (path === "/api/alerts" && method === "GET") {
+      const limit = clamp(Number(url.searchParams.get("limit") ?? 50), 1, 200);
+      const alerts = await all(
+        env,
+        "SELECT a.*, s.name AS site_name FROM alerts a LEFT JOIN sites s ON s.id = a.site_id ORDER BY a.ts DESC LIMIT ?",
+        [limit],
+      );
+      return json({ alerts });
+    }
+
+    if (path === "/api/alerts/read" && method === "POST") {
+      await run(env, "UPDATE alerts SET read_at = ? WHERE read_at IS NULL", [Date.now()]);
+      return json({ ok: true });
+    }
+
+    /* ------------------------------- settings ----------------------------- */
+    if (path === "/api/settings" && method === "GET") {
+      const settings = await getSettings(env, user.id);
+      return json({
+        settings: settings
+          ? {
+              ...settings,
+              telegram_token: settings.telegram_token ? "saved" : null,
+            }
+          : null,
+      });
+    }
+
+    if (path === "/api/settings" && method === "PATCH") {
+      const body = (await request.json()) as Record<string, unknown>;
+      const current = await getSettings(env, user.id);
+      const token =
+        body.telegram_token === null
+          ? null
+          : typeof body.telegram_token === "string" && body.telegram_token.trim()
+            ? body.telegram_token.trim()
+            : current?.telegram_token ?? null;
+      const chatId =
+        body.telegram_chat_id === null
+          ? null
+          : typeof body.telegram_chat_id === "string" && body.telegram_chat_id.trim()
+            ? body.telegram_chat_id.trim()
+            : current?.telegram_chat_id ?? null;
+      const enabled =
+        typeof body.telegram_enabled === "boolean"
+          ? body.telegram_enabled
+            ? 1
+            : 0
+          : current?.telegram_enabled ?? 0;
+      const cooldown = clamp(Number(body.cooldown_minutes ?? current?.cooldown_minutes ?? 30), 1, 1440);
+      const notifyResolved =
+        typeof body.notify_resolved === "boolean"
+          ? body.notify_resolved
+            ? 1
+            : 0
+          : current?.notify_resolved ?? 1;
+      await run(
+        env,
+        "INSERT INTO settings (user_id, telegram_token, telegram_chat_id, telegram_enabled, cooldown_minutes, notify_resolved) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET telegram_token = excluded.telegram_token, telegram_chat_id = excluded.telegram_chat_id, telegram_enabled = excluded.telegram_enabled, cooldown_minutes = excluded.cooldown_minutes, notify_resolved = excluded.notify_resolved",
+        [user.id, token, chatId, enabled, cooldown, notifyResolved],
+      );
+      return json({ ok: true });
+    }
+
+    if (path === "/api/telegram/connect" && method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as { token?: string };
+      const settings = await getSettings(env, user.id);
+      const token = (body.token ?? settings?.telegram_token ?? "").trim();
+      if (!token) return bad("add the bot token first");
+      const me = await telegramGet(token, "getMe");
+      if (!me.ok) return bad(`telegram rejected the token: ${me.error}`, 400);
+      const updates = await telegramGet(token, "getUpdates?limit=10&allowed_updates=%5B%22message%22%5D");
+      if (!updates.ok) return bad(`could not read updates: ${updates.error}`, 400);
+      const list = (updates.data as { result?: { message?: { chat?: { id: number; first_name?: string; username?: string } } }[] }).result ?? [];
+      const chat = list
+        .map((update) => update.message?.chat)
+        .filter((c): c is { id: number; first_name?: string; username?: string } => Boolean(c))
+        .pop();
+      if (!chat) {
+        return json({
+          connected: false,
+          botUsername: (me.data as { result?: { username?: string } }).result?.username ?? null,
+          message: "send /start to the bot, then press connect again",
+        });
+      }
+      await run(env, "UPDATE settings SET telegram_token = ?, telegram_chat_id = ?, telegram_enabled = 1 WHERE user_id = ?", [
+        token,
+        String(chat.id),
+        user.id,
+      ]);
+      await sendTelegram(token, String(chat.id), "✅ <b>raqib</b> is connected. Alerts for your sites will arrive here.");
+      return json({
+        connected: true,
+        chat: { id: chat.id, name: chat.first_name ?? chat.username ?? "Telegram" },
+        botUsername: (me.data as { result?: { username?: string } }).result?.username ?? null,
+      });
+    }
+
+    if (path === "/api/telegram/test" && method === "POST") {
+      const settings = await getSettings(env, user.id);
+      if (!settings?.telegram_token || !settings.telegram_chat_id) return bad("telegram is not connected yet");
+      const result = await sendTelegram(
+        settings.telegram_token,
+        settings.telegram_chat_id,
+        "🔔 <b>raqib</b> test alert — this is how alerts will look.",
+      );
+      return json(result);
+    }
+
+    if (path === "/api/test-alert" && method === "POST") {
+      const settings = await getSettings(env, user.id);
+      await deliverAlert(env, settings, {
+        siteId: null,
+        incidentId: null,
+        title: "Test alert",
+        text: "🔔 <b>raqib</b> test alert — this is how alerts will look.",
+      });
+      return json({ ok: true });
+    }
+
+    return bad("not found", 404);
+  } catch (error) {
+    return json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+  }
+}
+
+/* ------------------------------- helpers -------------------------------- */
+
+function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function normalizeUrl(input: string): string | null {
+  let raw = input.trim();
+  if (!raw) return null;
+  if (!/^https?:\/\//i.test(raw)) raw = "https://" + raw;
+  try {
+    const url = new URL(raw);
+    if (!url.hostname.includes(".")) return null;
+    url.hash = "";
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    return null;
+  }
+}
+
+async function telegramGet(
+  token: string,
+  method: string,
+): Promise<{ ok: boolean; data: unknown; error: string | null }> {
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = (await response.json()) as { ok?: boolean; description?: string };
+    if (!response.ok || data.ok === false) {
+      return { ok: false, data, error: data.description ?? `telegram ${response.status}` };
+    }
+    return { ok: true, data, error: null };
+  } catch (e) {
+    return { ok: false, data: null, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+async function overview(env: Env, userId: string) {
+  const now = Date.now();
+  const since24 = now - DAY;
+  const since7 = now - 7 * DAY;
+
+  const sites = await all<Site>(env, "SELECT * FROM sites WHERE user_id = ? ORDER BY sort_order, created_at", [userId]);
+
+  const uptimeRow = await first<{ total: number; ok: number; latency: number | null }>(
+    env,
+    "SELECT COUNT(*) AS total, SUM(ok) AS ok, AVG(latency_ms) AS latency FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN (SELECT id FROM sites WHERE user_id = ?)",
+    [since24, userId],
+  );
+
+  const hourly = await all<{ bucket: number; avg: number }>(
+    env,
+    "SELECT CAST(ts / 3600000 AS INTEGER) AS bucket, AVG(latency_ms) AS avg FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN (SELECT id FROM sites WHERE user_id = ?) GROUP BY bucket ORDER BY bucket",
+    [since24, userId],
+  );
+
+  const recent = await all<{ site_id: string; ok: number; latency_ms: number | null }>(
+    env,
+    "SELECT site_id, ok, latency_ms FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN (SELECT id FROM sites WHERE user_id = ?) ORDER BY ts DESC LIMIT 500",
+    [since24, userId],
+  );
+
+  const bars = await all<{ site_id: string; avg: number; n: number }>(
+    env,
+    "SELECT site_id, AVG(latency_ms) AS avg, COUNT(*) AS n FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN (SELECT id FROM sites WHERE user_id = ?) GROUP BY site_id",
+    [since24, userId],
+  );
+
+  const incidents = await all<{
+    id: string;
+    site_id: string;
+    kind: string;
+    severity: string;
+    summary: string;
+    started_at: number;
+    resolved_at: number | null;
+    site_name: string;
+  }>(
+    env,
+    "SELECT i.*, s.name AS site_name FROM incidents i JOIN sites s ON s.id = i.site_id WHERE i.started_at >= ? AND s.user_id = ? ORDER BY i.started_at DESC LIMIT 40",
+    [since7, userId],
+  );
+
+  const sslRows = await all<{ site_id: string; not_after: number | null; ok: number }>(
+    env,
+    "SELECT c.site_id, c.not_after, c.ok FROM ssl_certs c JOIN sites s ON s.id = c.site_id WHERE s.user_id = ?",
+    [userId],
+  );
+
+  const alerts = await all(
+    env,
+    "SELECT a.id, a.ts, a.title, a.text, a.ok, a.channel, a.site_id FROM alerts a ORDER BY a.ts DESC LIMIT 8",
+  );
+
+  const siteList = sites.map((site) => {
+    const ssl = sslRows.find((row) => row.site_id === site.id);
+    return {
+      id: site.id,
+      name: site.name,
+      url: site.url,
+      status: site.status,
+      status_since: site.status_since,
+      latency: site.last_latency_ms,
+      status_code: site.last_status_code,
+      last_http_at: site.last_http_at,
+      last_error: site.last_error,
+      enabled: site.enabled,
+      interval_minutes: site.interval_minutes,
+      ssl_days: ssl?.not_after ? Math.floor((ssl.not_after - now) / DAY) : null,
+    };
+  });
+
+  const dots = sites.map((site) => ({
+    site_id: site.id,
+    results: recent
+      .filter((row) => row.site_id === site.id)
+      .slice(0, 14)
+      .map((row) => (row.ok ? 1 : 0))
+      .reverse(),
+  }));
+
+  const totalChecks = uptimeRow?.total ?? 0;
+  const okChecks = uptimeRow?.ok ?? 0;
+
+  return {
+    stats: {
+      sites: sites.length,
+      up: sites.filter((s) => s.status === "up").length,
+      slow: sites.filter((s) => s.status === "slow").length,
+      down: sites.filter((s) => s.status === "down").length,
+      unknown: sites.filter((s) => s.status === "unknown").length,
+      uptime: totalChecks ? Math.round((okChecks / totalChecks) * 1000) / 10 : null,
+      latency: uptimeRow?.latency ? Math.round(uptimeRow.latency) : null,
+      openIncidents: incidents.filter((i) => !i.resolved_at).length,
+      alerts: alerts.length,
+      checks: totalChecks,
+    },
+    sparkline: hourly.map((row) => ({ t: row.bucket * 3_600_000, v: Math.round(row.avg) })),
+    sites: siteList,
+    dots,
+    bars: bars
+      .map((row) => {
+        const site = sites.find((s) => s.id === row.site_id);
+        return {
+          site_id: row.site_id,
+          name: site?.name ?? "",
+          latency: Math.round(row.avg),
+          checks: row.n,
+          status: site?.status ?? "unknown",
+        };
+      })
+      .sort((a, b) => b.latency - a.latency),
+    timeline: incidents.map((row) => ({
+      id: row.id,
+      site_id: row.site_id,
+      site_name: row.site_name,
+      kind: row.kind,
+      severity: row.severity,
+      summary: row.summary,
+      started_at: row.started_at,
+      resolved_at: row.resolved_at,
+    })),
+    alerts,
+    generatedAt: now,
+  };
+}
+
+async function siteDetail(env: Env, site: Site) {
+  const now = Date.now();
+  const ssl = await first<{ not_after: number | null; issuer: string | null; checked_at: number; ok: number; note: string | null }>(
+    env,
+    "SELECT * FROM ssl_certs WHERE site_id = ?",
+    [site.id],
+  );
+
+  const seoRows = await all<{ ts: number; score: number; issues: string; data: string }>(
+    env,
+    "SELECT ts, score, issues, data FROM seo_snapshots WHERE site_id = ? ORDER BY ts DESC LIMIT 2",
+    [site.id],
+  );
+
+  const incidents = await all(
+    env,
+    "SELECT * FROM incidents WHERE site_id = ? ORDER BY started_at DESC LIMIT 30",
+    [site.id],
+  );
+
+  const checks = await all<{ ts: number; ok: number; status_code: number | null; latency_ms: number | null; detail: string | null }>(
+    env,
+    "SELECT ts, ok, status_code, latency_ms, detail FROM checks WHERE site_id = ? AND kind = 'http' ORDER BY ts DESC LIMIT 120",
+    [site.id],
+  );
+
+  const latency = await all<{ bucket: number; avg: number }>(
+    env,
+    "SELECT CAST(ts / 3600000 AS INTEGER) AS bucket, AVG(latency_ms) AS avg FROM checks WHERE site_id = ? AND kind = 'http' AND ts >= ? GROUP BY bucket ORDER BY bucket",
+    [site.id, now - 7 * DAY],
+  );
+
+  const uptime = async (since: number) => {
+    const row = await first<{ total: number; ok: number }>(
+      env,
+      "SELECT COUNT(*) AS total, SUM(ok) AS ok FROM checks WHERE site_id = ? AND kind = 'http' AND ts >= ?",
+      [site.id, since],
+    );
+    if (!row?.total) return null;
+    return Math.round(((row.ok ?? 0) / row.total) * 1000) / 10;
+  };
+
+  const linkCounts = await all<{ status: string; n: number }>(
+    env,
+    "SELECT status, COUNT(*) AS n FROM links WHERE site_id = ? GROUP BY status",
+    [site.id],
+  );
+  const brokenLinks = await all<{ url: string; http_status: number | null }>(
+    env,
+    "SELECT url, http_status FROM links WHERE site_id = ? AND status = 'broken' ORDER BY id LIMIT 50",
+    [site.id],
+  );
+
+  return {
+    site,
+    ssl,
+    seo: {
+      current: seoRows[0] ? { ts: seoRows[0].ts, score: seoRows[0].score, issues: JSON.parse(seoRows[0].issues || "[]"), data: JSON.parse(seoRows[0].data || "{}") } : null,
+      previous: seoRows[1] ? { ts: seoRows[1].ts, score: seoRows[1].score } : null,
+    },
+    incidents,
+    checks,
+    latency: latency.map((row) => ({ t: row.bucket * 3_600_000, v: Math.round(row.avg) })),
+    uptime: {
+      d1: await uptime(now - DAY),
+      d7: await uptime(now - 7 * DAY),
+      d30: await uptime(now - 30 * DAY),
+    },
+    links: {
+      counts: Object.fromEntries(linkCounts.map((row) => [row.status, row.n])),
+      broken: brokenLinks,
+    },
+  };
+}

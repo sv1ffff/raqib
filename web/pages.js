@@ -1,0 +1,434 @@
+import {
+  avatar,
+  bars,
+  clockTime,
+  dayLabel,
+  dotGrid,
+  duration,
+  esc,
+  hostOf,
+  ms,
+  pct,
+  sparkline,
+  statusPill,
+  timeAgo,
+  timeline,
+  kindColor,
+} from "./ui.js";
+
+const dotsMenu = `<span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>`;
+
+function cardHead(title, extra = "") {
+  return `<div class="card-head"><span class="card-title">${esc(title)}</span>${extra || dotsMenu}</div>`;
+}
+
+export function overviewPage(data) {
+  const { stats, sparkline: spark, dots, bars: barItems, timeline: incidents, sites, alerts } = data;
+  const uptimeValue = stats.uptime === null ? "—" : pct(stats.uptime);
+  const upShare = stats.sites ? Math.round((stats.up / stats.sites) * 100) : 0;
+  const issueShare = stats.sites ? Math.round(((stats.slow + stats.down) / stats.sites) * 100) : 0;
+
+  return `
+  <div class="page-head">
+    <h1>Raqib</h1>
+    <div class="head-controls">
+      <span class="chip">Last 24h</span>
+      <span class="chip">Sites: ${stats.sites}</span>
+      <button class="round-btn" id="refresh-btn" title="Refresh">
+        <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.7-5.7L20 8.5V4m0 0h-4.5M20 12a8 8 0 0 1-13.7 5.7L4 15.5V20m0 0h4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <section class="card card-uptime">
+      ${cardHead("Uptime")}
+      <div class="metrics">
+        <div class="metric">
+          <span class="metric-value">${uptimeValue}</span>
+          <span class="metric-label"><i class="tri tri-up"></i>All sites</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value accent-orange">${stats.latency === null ? "—" : ms(stats.latency)}</span>
+          <span class="metric-label"><i class="tri tri-down"></i>Avg response</span>
+        </div>
+      </div>
+      ${sparkline(spark)}
+    </section>
+
+    <section class="card card-status">
+      ${cardHead("Status")}
+      <div class="metrics">
+        <div class="metric">
+          <span class="metric-value">${upShare}%</span>
+          <span class="metric-label"><i class="tri tri-up"></i>Sites up</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value accent-orange">${issueShare}%</span>
+          <span class="metric-label"><i class="tri tri-down"></i>Need attention</span>
+        </div>
+      </div>
+      ${dotGrid(dots)}
+    </section>
+
+    <section class="card card-timeline">
+      ${cardHead("Incidents timeline")}
+      ${
+        incidents.length
+          ? timeline(incidents)
+          : `<div class="timeline-empty"><span>No incidents in the last 7 days</span></div>`
+      }
+    </section>
+
+    <section class="card card-response">
+      ${cardHead("Response time")}
+      ${bars(barItems)}
+      <div class="legend">
+        <span><i style="background:var(--lime)"></i>Fast</span>
+        <span><i style="background:var(--orange)"></i>Slow</span>
+        <span><i style="background:var(--purple)"></i>Down</span>
+        <span class="legend-total">Checks: ${stats.checks}</span>
+      </div>
+    </section>
+
+    <section class="card card-sites">
+      ${cardHead("Sites", `<button class="ghost-btn" id="add-site-btn">+ Add site</button>`)}
+      <div class="site-list">
+        ${
+          sites.length
+            ? sites
+                .map(
+                  (site) => `
+          <a class="site-row" href="/sites/${esc(site.id)}">
+            ${avatar(site.name)}
+            <span class="site-main">
+              <strong>${esc(site.name)}</strong>
+              <span>${esc(hostOf(site.url))}</span>
+            </span>
+            ${site.enabled ? statusPill(site.status) : `<span class="pill pill-paused"><i></i>Paused</span>`}
+            <span class="site-meta">${ms(site.latency)}</span>
+            <span class="site-meta">${site.ssl_days === null ? "SSL —" : `SSL ${site.ssl_days}d`}</span>
+            <span class="site-meta muted">${timeAgo(site.last_http_at)}</span>
+          </a>`,
+                )
+                .join("")
+            : `<div class="empty">No sites yet. Add the first one.</div>`
+        }
+      </div>
+    </section>
+
+    <section class="card card-alerts">
+      ${cardHead("Latest alerts", `<a class="ghost-btn" href="/alerts">All alerts</a>`)}
+      <div class="alert-list">
+        ${
+          alerts.length
+            ? alerts
+                .map(
+                  (alert) => `
+          <div class="alert-row">
+            <span class="alert-dot ${alert.ok ? "ok" : "fail"}"></span>
+            <span class="alert-text">${esc(alert.title)}</span>
+            <span class="alert-time">${timeAgo(alert.ts)}</span>
+          </div>`,
+                )
+                .join("")
+            : `<div class="empty">No alerts yet. You will hear from raqib here and on Telegram.</div>`
+        }
+      </div>
+    </section>
+  </div>`;
+}
+
+export function sitesPage(sites) {
+  return `
+  <div class="page-head">
+    <h1>Sites</h1>
+    <div class="head-controls">
+      <button class="chip chip-action" id="add-site-btn">+ Add site</button>
+    </div>
+  </div>
+  <div class="grid">
+    <section class="card card-full">
+      ${cardHead("All sites")}
+      <div class="site-list">
+        ${
+          sites.length
+            ? sites
+                .map(
+                  (site) => `
+          <a class="site-row" href="/sites/${esc(site.id)}">
+            ${avatar(site.name)}
+            <span class="site-main">
+              <strong>${esc(site.name)}</strong>
+              <span>${esc(site.url)}</span>
+            </span>
+            ${site.enabled ? statusPill(site.status) : `<span class="pill pill-paused"><i></i>Paused</span>`}
+            <span class="site-meta">${ms(site.last_latency_ms)}</span>
+            <span class="site-meta muted">every ${site.interval_minutes}m</span>
+            <span class="site-meta muted">${timeAgo(site.last_http_at)}</span>
+          </a>`,
+                )
+                .join("")
+            : `<div class="empty">No sites yet.</div>`
+        }
+      </div>
+    </section>
+  </div>`;
+}
+
+export function sitePage(data) {
+  const { site, ssl, seo, incidents, checks, latency, uptime, links } = data;
+  const sslDays = ssl?.not_after ? Math.floor((ssl.not_after - Date.now()) / 86_400_000) : null;
+  const seoCurrent = seo?.current;
+  const seoDelta = seoCurrent && seo.previous ? seoCurrent.score - seo.previous.score : null;
+  const broken = links.broken ?? [];
+  const checksRows = checks
+    .slice(0, 24)
+    .map(
+      (check) => `
+    <div class="check-row">
+      <span class="check-dot ${check.ok ? "ok" : "fail"}"></span>
+      <span class="check-time">${clockTime(check.ts)}</span>
+      <span class="check-code">${check.status_code ?? "—"}</span>
+      <span class="check-latency">${ms(check.latency_ms)}</span>
+      <span class="check-note muted">${esc(check.detail ?? "")}</span>
+    </div>`,
+    )
+    .join("");
+
+  return `
+  <div class="page-head">
+    <div class="head-title">
+      <a class="back" href="/">←</a>
+      <h1>${esc(site.name)}</h1>
+    </div>
+    <div class="head-controls">
+      <a class="chip" href="${esc(site.url)}" target="_blank" rel="noreferrer">${esc(hostOf(site.url))}</a>
+      <button class="chip chip-action" id="check-now">Check now</button>
+      <button class="round-btn" id="site-menu" title="Site settings">${dotsMenu}</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <section class="card card-uptime">
+      ${cardHead("Uptime")}
+      <div class="metrics">
+        <div class="metric">
+          <span class="metric-value">${uptime.d1 === null ? "—" : pct(uptime.d1)}</span>
+          <span class="metric-label"><i class="tri tri-up"></i>Last 24h</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value accent-orange">${site.last_latency_ms === null ? "—" : ms(site.last_latency_ms)}</span>
+          <span class="metric-label"><i class="tri tri-down"></i>Response</span>
+        </div>
+      </div>
+      <div class="stat-strip">
+        <span><b>7d</b> ${uptime.d7 === null ? "—" : pct(uptime.d7)}</span>
+        <span><b>30d</b> ${uptime.d30 === null ? "—" : pct(uptime.d30)}</span>
+        <span><b>HTTP</b> ${site.last_status_code ?? "—"}</span>
+      </div>
+      ${sparkline(latency.slice(-48), { height: 110 })}
+    </section>
+
+    <section class="card card-status">
+      ${cardHead("Certificate")}
+      <div class="metrics">
+        <div class="metric">
+          <span class="metric-value ${sslDays !== null && sslDays < 14 ? "accent-orange" : ""}">${sslDays === null ? "—" : sslDays + "d"}</span>
+          <span class="metric-label"><i class="tri tri-up"></i>Until expiry</span>
+        </div>
+      </div>
+      <div class="kv">
+        <span>Issuer</span><b>${esc(ssl?.issuer ?? "—")}</b>
+        <span>Checked</span><b>${timeAgo(ssl?.checked_at)}</b>
+        <span>Warning</span><b>${site.ssl_warn_days} days before</b>
+      </div>
+    </section>
+
+    <section class="card card-timeline">
+      ${cardHead("Incidents")}
+      ${
+        incidents.length
+          ? `<div class="incident-list">${incidents
+              .slice(0, 8)
+              .map(
+                (incident) => `
+          <div class="incident-row">
+            <span class="incident-bar" style="background:${kindColor[incident.kind] ?? "var(--lime)"}"></span>
+            <span class="incident-main">
+              <strong>${esc(incident.summary)}</strong>
+              <span>${esc(incident.kind)} · ${dayLabel(incident.started_at)} ${clockTime(incident.started_at)}</span>
+            </span>
+            <span class="incident-state ${incident.resolved_at ? "resolved" : "open"}">${
+              incident.resolved_at ? duration(incident.resolved_at - incident.started_at) : "open"
+            }</span>
+          </div>`,
+              )
+              .join("")}</div>`
+          : `<div class="empty">No incidents. Clean record.</div>`
+      }
+    </section>
+
+    <section class="card card-response">
+      ${cardHead("SEO health")}
+      ${
+        seoCurrent
+          ? `<div class="metrics">
+              <div class="metric">
+                <span class="metric-value">${seoCurrent.score}<small>/100</small></span>
+                <span class="metric-label"><i class="tri ${seoDelta !== null && seoDelta < 0 ? "tri-down" : "tri-up"}"></i>${
+                  seoDelta === null ? "Score" : (seoDelta > 0 ? "+" : "") + seoDelta + " since last"
+                }</span>
+              </div>
+              <div class="metric">
+                <span class="metric-value accent-orange">${seoCurrent.issues.length}</span>
+                <span class="metric-label"><i class="tri tri-down"></i>Issues</span>
+              </div>
+            </div>
+            <div class="issue-list">
+              ${
+                seoCurrent.issues.length
+                  ? seoCurrent.issues
+                      .map(
+                        (issue) =>
+                          `<span class="issue issue-${issue.severity}">${esc(issue.message)}</span>`,
+                      )
+                      .join("")
+                  : `<span class="issue issue-ok">No SEO issues found</span>`
+              }
+            </div>
+            <div class="kv">
+              <span>Title</span><b>${esc(seoCurrent.data.title ?? "—")}</b>
+              <span>Sitemap</span><b>${seoCurrent.data.sitemapUrls ?? 0} urls</b>
+              <span>robots.txt</span><b>${seoCurrent.data.robotsTxt ? "found" : "missing"}</b>
+            </div>`
+          : `<div class="empty">SEO audit runs within the next hour.</div>`
+      }
+    </section>
+
+    <section class="card card-sites">
+      ${cardHead("Broken links", `<span class="ghost-btn">${broken.length} broken</span>`)}
+      ${
+        broken.length
+          ? `<div class="link-list">${broken
+              .slice(0, 10)
+              .map(
+                (link) =>
+                  `<div class="link-row"><span class="check-code">${link.http_status ?? "—"}</span><span class="link-url">${esc(link.url)}</span></div>`,
+              )
+              .join("")}</div>`
+          : `<div class="empty">No broken links found in the last crawl.</div>`
+      }
+    </section>
+
+    <section class="card card-alerts">
+      ${cardHead("Recent checks")}
+      <div class="check-list">${checksRows || `<div class="empty">No checks yet.</div>`}</div>
+    </section>
+  </div>`;
+}
+
+export function alertsPage(alerts) {
+  return `
+  <div class="page-head">
+    <h1>Alerts</h1>
+    <div class="head-controls"><span class="chip">${alerts.length} total</span></div>
+  </div>
+  <div class="grid">
+    <section class="card card-full">
+      ${cardHead("Alert history")}
+      <div class="alert-feed">
+        ${
+          alerts.length
+            ? alerts
+                .map(
+                  (alert) => `
+          <div class="feed-row">
+            <span class="alert-dot ${alert.ok ? "ok" : "fail"}"></span>
+            <span class="feed-main">
+              <strong>${esc(alert.title)}</strong>
+              <span>${esc(alert.text.replace(/<[^>]+>/g, ""))}</span>
+            </span>
+            <span class="feed-meta">${esc(alert.channel)}</span>
+            <span class="feed-meta muted">${timeAgo(alert.ts)}</span>
+          </div>`,
+                )
+                .join("")
+            : `<div class="empty">No alerts yet.</div>`
+        }
+      </div>
+    </section>
+  </div>`;
+}
+
+export function settingsPage(settings, user) {
+  const connected = Boolean(settings?.telegram_token && settings?.telegram_chat_id && settings?.telegram_enabled);
+  return `
+  <div class="page-head">
+    <h1>Settings</h1>
+    <div class="head-controls"><span class="chip">${esc(user?.email ?? "")}</span></div>
+  </div>
+  <div class="grid">
+    <section class="card card-half">
+      ${cardHead("Telegram alerts")}
+      <p class="hint">
+        Create a bot with <a href="https://t.me/BotFather" target="_blank" rel="noreferrer">@BotFather</a> (send
+        <code>/newbot</code>), paste the token here, send <code>/start</code> to your bot, then press connect.
+      </p>
+      <label class="field">
+        <span>Bot token</span>
+        <input id="tg-token" type="password" placeholder="${settings?.telegram_token ? "saved — paste a new one to replace" : "123456:ABC-DEF..."}" autocomplete="off" />
+      </label>
+      <div class="row-actions">
+        <button class="chip chip-action" id="tg-connect">${connected ? "Reconnect" : "Connect"}</button>
+        <button class="chip" id="tg-test" ${connected ? "" : "disabled"}>Send test</button>
+        <span class="status-line" id="tg-status">${connected ? "Connected" : "Not connected"}</span>
+      </div>
+    </section>
+
+    <section class="card card-half">
+      ${cardHead("Alert rules")}
+      <label class="field">
+        <span>Repeat suppression</span>
+        <input id="cooldown" type="number" min="1" max="1440" value="${settings?.cooldown_minutes ?? 30}" />
+      </label>
+      <label class="toggle">
+        <input id="notify-resolved" type="checkbox" ${settings?.notify_resolved ? "checked" : ""} />
+        <span>Tell me when a site recovers</span>
+      </label>
+      <div class="row-actions">
+        <button class="chip chip-action" id="save-rules">Save</button>
+        <span class="status-line" id="rules-status"></span>
+      </div>
+    </section>
+
+    <section class="card card-half">
+      ${cardHead("Account")}
+      <div class="kv">
+        <span>Email</span><b>${esc(user?.email ?? "")}</b>
+        <span>Plan</span><b>Cloudflare free tier</b>
+      </div>
+      <div class="row-actions">
+        <button class="chip" id="logout">Sign out</button>
+      </div>
+    </section>
+  </div>`;
+}
+
+export function authPage(mode) {
+  const isSetup = mode === "setup";
+  return `
+  <div class="auth-wrap">
+    <div class="auth-card">
+      <div class="auth-logo">r</div>
+      <h2>${isSetup ? "Set up raqib" : "Welcome back"}</h2>
+      <p class="hint">${isSetup ? "This instance is yours. Choose the password you will sign in with." : "Sign in to watch your sites."}</p>
+      <form id="auth-form">
+        <label class="field"><span>Email</span><input id="auth-email" type="email" autocomplete="username" required value="${isSetup ? "santadisx@gmail.com" : ""}" ${isSetup ? "" : "autofocus"} /></label>
+        <label class="field"><span>Password</span><input id="auth-password" type="password" autocomplete="${isSetup ? "new-password" : "current-password"}" required minlength="8" /></label>
+        <button class="chip chip-action wide" type="submit">${isSetup ? "Create account" : "Sign in"}</button>
+        <p class="auth-error" id="auth-error"></p>
+      </form>
+    </div>
+  </div>`;
+}

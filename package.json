@@ -1,0 +1,12 @@
+{
+  "name": "raqib",
+  "version": "1.0.0",
+  "private": false,
+  "description": "One place that watches every site you run: uptime, response time, certificates, SEO and broken links, with Telegram alerts.",
+  "license": "MIT",
+  "author": "Saif Fikry",
+  "scripts": {
+    "build": "python3 scripts/build.py",
+    "deploy": "python3 scripts/deploy.py all"
+  }
+}

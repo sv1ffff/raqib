@@ -1,0 +1,311 @@
+import { api } from "./api.js";
+import {
+  alertsPage,
+  authPage,
+  overviewPage,
+  settingsPage,
+  sitePage,
+  sitesPage,
+} from "./pages.js";
+import { esc } from "./ui.js";
+
+const root = document.getElementById("app");
+
+const icons = {
+  home: `<svg viewBox="0 0 24 24"><path d="M4 11.5 12 4l8 7.5M6 10v9h12v-9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  globe: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M4 12h16M12 4c2.2 2.2 3.3 5 3.3 8s-1.1 5.8-3.3 8c-2.2-2.2-3.3-5-3.3-8s1.1-5.8 3.3-8Z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`,
+  bell: `<svg viewBox="0 0 24 24"><path d="M6.5 9.5a5.5 5.5 0 0 1 11 0c0 4 1.5 5.5 1.5 5.5H5s1.5-1.5 1.5-5.5ZM10 18a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  gear: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3v2.2M12 18.8V21M4.2 7.5l1.9 1.1M17.9 15.4l1.9 1.1M4.2 16.5l1.9-1.1M17.9 8.6l1.9-1.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`,
+  plus: `<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>`,
+  search: `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m16 16 4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  box: `<svg viewBox="0 0 24 24"><path d="M4 8.5 12 4l8 4.5v7L12 20l-8-4.5v-7Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M4 8.5 12 13l8-4.5M12 13v7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`,
+};
+
+function shell(active, content) {
+  const tabIcons = { overview: icons.box, sites: icons.globe, alerts: icons.bell, settings: icons.gear };
+  const tab = (href, label, key) =>
+    `<a class="tab ${active === key ? "active" : ""}" href="${href}">${tabIcons[key] ?? ""}${label}</a>`;
+  const railItem = (href, key, icon, title) =>
+    `<a class="rail-btn ${active === key ? "active" : ""}" href="${href}" title="${title}" aria-label="${title}">${icon}</a>`;
+  return `
+  <div class="shell">
+    <header class="topbar">
+      <a class="logo" href="/" aria-label="raqib">r</a>
+      <nav class="tabs">
+        ${tab("/", "Overview", "overview")}
+        ${tab("/sites", "Sites", "sites")}
+        ${tab("/alerts", "Alerts", "alerts")}
+        ${tab("/settings", "Settings", "settings")}
+      </nav>
+      <div class="topbar-right">
+        <button class="round-btn" id="search-btn" title="Search sites">${icons.search}</button>
+        <div class="profile">
+          <div class="profile-text"><strong>Saif Fikry</strong><span>@sv1ffff</span></div>
+          <span class="avatar avatar-lg">SF<i class="profile-dot"></i></span>
+        </div>
+      </div>
+    </header>
+    <div class="layout">
+      <aside class="rail">
+        ${railItem("/", "overview", icons.home, "Overview")}
+        ${railItem("/sites", "sites", icons.globe, "Sites")}
+        ${railItem("/alerts", "alerts", icons.bell, "Alerts")}
+        ${railItem("/settings", "settings", icons.gear, "Settings")}
+        <button class="rail-btn rail-add" id="add-site-rail" title="Add site">${icons.plus}</button>
+      </aside>
+      <main class="view" id="view">${content}</main>
+    </div>
+  </div>`;
+}
+
+function authShell(content) {
+  return `<div class="auth-bg">${content}</div>`;
+}
+
+function navigate(path, replace = false) {
+  if (replace) history.replaceState({}, "", path);
+  else history.pushState({}, "", path);
+  route();
+}
+
+async function route() {
+  const path = location.pathname;
+  try {
+    const setup = await api.setupStatus();
+    if (setup.needsSetup) {
+      if (path !== "/setup") return navigate("/setup", true);
+      renderAuth("setup");
+      return;
+    }
+    const me = await api.me();
+    if (!me.user) {
+      if (path !== "/login") return navigate("/login", true);
+      renderAuth("login");
+      return;
+    }
+    if (path === "/login" || path === "/setup") return navigate("/", true);
+
+    if (path === "/" || path === "") {
+      const data = await api.overview();
+      root.innerHTML = shell("overview", overviewPage(data));
+      wireOverview();
+      return;
+    }
+    if (path === "/sites") {
+      const data = await api.sites();
+      root.innerHTML = shell("sites", sitesPage(data.sites));
+      wireSites();
+      return;
+    }
+    const siteMatch = /^\/sites\/(.+)$/.exec(path);
+    if (siteMatch) {
+      const data = await api.site(siteMatch[1]);
+      root.innerHTML = shell("sites", sitePage(data));
+      wireSite(data.site);
+      return;
+    }
+    if (path === "/alerts") {
+      const data = await api.alerts();
+      root.innerHTML = shell("alerts", alertsPage(data.alerts));
+      api.markAlertsRead().catch(() => {});
+      return;
+    }
+    if (path === "/settings") {
+      const data = await api.settings();
+      const me = await api.me();
+      root.innerHTML = shell("settings", settingsPage(data.settings, me.user));
+      wireSettings();
+      return;
+    }
+    navigate("/", true);
+  } catch (error) {
+    if (error.status === 401) return navigate("/login", true);
+    root.innerHTML = shell("", `<div class="card card-full"><div class="empty">${esc(error.message)}</div></div>`);
+  }
+}
+
+function renderAuth(mode) {
+  root.innerHTML = authShell(authPage(mode));
+  const form = document.getElementById("auth-form");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const email = document.getElementById("auth-email").value.trim();
+    const password = document.getElementById("auth-password").value;
+    const errorNode = document.getElementById("auth-error");
+    errorNode.textContent = "";
+    try {
+      if (mode === "setup") await api.setup({ email, password });
+      else await api.login({ email, password });
+      navigate("/", true);
+    } catch (error) {
+      errorNode.textContent = error.message;
+    }
+  });
+}
+
+/* ------------------------------- dialogs -------------------------------- */
+
+function openDialog(html, onMount) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "dialog";
+  dialog.innerHTML = html;
+  document.body.appendChild(dialog);
+  dialog.addEventListener("close", () => dialog.remove());
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  onMount(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+function addSiteDialog() {
+  openDialog(
+    `<form class="dialog-body" id="site-form">
+      <h3>Add a site</h3>
+      <label class="field"><span>Address</span><input id="site-url" placeholder="https://example.com" required autocomplete="off" /></label>
+      <label class="field"><span>Name (optional)</span><input id="site-name" placeholder="Example" autocomplete="off" /></label>
+      <p class="auth-error" id="site-error"></p>
+      <div class="row-actions">
+        <button class="chip chip-action" type="submit">Add and check</button>
+        <button class="chip" type="button" data-close>Cancel</button>
+      </div>
+    </form>`,
+    (dialog) => {
+      dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+      dialog.querySelector("#site-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const url = dialog.querySelector("#site-url").value.trim();
+        const name = dialog.querySelector("#site-name").value.trim();
+        const errorNode = dialog.querySelector("#site-error");
+        try {
+          const result = await api.addSite({ url, name });
+          dialog.close();
+          navigate(`/sites/${result.site.id}`);
+        } catch (error) {
+          errorNode.textContent = error.message;
+        }
+      });
+    },
+  );
+}
+
+function siteSettingsDialog(site) {
+  openDialog(
+    `<form class="dialog-body" id="settings-form">
+      <h3>${esc(site.name)}</h3>
+      <label class="field"><span>Name</span><input id="edit-name" value="${esc(site.name)}" /></label>
+      <label class="field"><span>Check every (minutes)</span><input id="edit-interval" type="number" min="1" max="1440" value="${site.interval_minutes}" /></label>
+      <label class="field"><span>Certificate warning (days)</span><input id="edit-ssl" type="number" min="1" max="90" value="${site.ssl_warn_days}" /></label>
+      <label class="toggle"><input id="edit-enabled" type="checkbox" ${site.enabled ? "checked" : ""} /><span>Monitoring enabled</span></label>
+      <div class="row-actions">
+        <button class="chip chip-action" type="submit">Save</button>
+        <button class="chip" type="button" id="delete-site">Delete site</button>
+        <button class="chip" type="button" data-close>Close</button>
+      </div>
+    </form>`,
+    (dialog) => {
+      dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+      dialog.querySelector("#settings-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        await api.updateSite(site.id, {
+          name: dialog.querySelector("#edit-name").value,
+          interval_minutes: Number(dialog.querySelector("#edit-interval").value),
+          ssl_warn_days: Number(dialog.querySelector("#edit-ssl").value),
+          enabled: dialog.querySelector("#edit-enabled").checked,
+        });
+        dialog.close();
+        route();
+      });
+      dialog.querySelector("#delete-site").addEventListener("click", async () => {
+        if (!confirm(`Delete ${site.name} and its history?`)) return;
+        await api.deleteSite(site.id);
+        dialog.close();
+        navigate("/sites");
+      });
+    },
+  );
+}
+
+/* ------------------------------- wiring --------------------------------- */
+
+function wireOverview() {
+  document.getElementById("refresh-btn")?.addEventListener("click", () => route());
+  document.getElementById("add-site-btn")?.addEventListener("click", addSiteDialog);
+  document.getElementById("add-site-rail")?.addEventListener("click", addSiteDialog);
+  document.getElementById("search-btn")?.addEventListener("click", () => {
+    const query = prompt("Filter sites by name");
+    if (!query) return;
+    document.querySelectorAll(".site-row").forEach((row) => {
+      row.style.display = row.textContent.toLowerCase().includes(query.toLowerCase()) ? "" : "none";
+    });
+  });
+}
+
+function wireSites() {
+  document.getElementById("add-site-btn")?.addEventListener("click", addSiteDialog);
+  document.getElementById("add-site-rail")?.addEventListener("click", addSiteDialog);
+}
+
+function wireSite(site) {
+  document.getElementById("add-site-rail")?.addEventListener("click", addSiteDialog);
+  document.getElementById("check-now")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = "Checking…";
+    try {
+      await api.checkSite(site.id, "http");
+      await route();
+    } catch (error) {
+      button.textContent = "Failed";
+    }
+  });
+  document.getElementById("site-menu")?.addEventListener("click", () => siteSettingsDialog(site));
+}
+
+function wireSettings() {
+  document.getElementById("add-site-rail")?.addEventListener("click", addSiteDialog);
+  const status = document.getElementById("tg-status");
+  document.getElementById("tg-connect")?.addEventListener("click", async () => {
+    const token = document.getElementById("tg-token").value.trim();
+    status.textContent = "Connecting…";
+    try {
+      const result = await api.telegramConnect(token);
+      if (result.connected) {
+        status.textContent = `Connected to ${result.chat.name}`;
+      } else {
+        status.textContent = `Open t.me/${result.botUsername ?? "your bot"} and send /start, then press connect again`;
+      }
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  });
+  document.getElementById("tg-test")?.addEventListener("click", async () => {
+    status.textContent = "Sending…";
+    try {
+      const result = await api.telegramTest();
+      status.textContent = result.ok ? "Test sent" : `Failed: ${result.error}`;
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  });
+  document.getElementById("save-rules")?.addEventListener("click", async () => {
+    const note = document.getElementById("rules-status");
+    await api.saveSettings({
+      cooldown_minutes: Number(document.getElementById("cooldown").value),
+      notify_resolved: document.getElementById("notify-resolved").checked,
+    });
+    note.textContent = "Saved";
+    setTimeout(() => (note.textContent = ""), 2000);
+  });
+  document.getElementById("logout")?.addEventListener("click", async () => {
+    await api.logout();
+    navigate("/login", true);
+  });
+}
+
+window.addEventListener("popstate", () => route());
+route();
+setInterval(() => {
+  if (location.pathname === "/" && document.visibilityState === "visible") route();
+}, 60_000);
