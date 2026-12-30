@@ -7,6 +7,7 @@ import {
   purgeExpiredSessions,
   readCookie,
   sessionCookie,
+  resetPassword,
   sessionUser,
   userCount,
   verifyLogin,
@@ -268,6 +269,77 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       );
       await sendCode(env, email, code);
       return json({ ok: true });
+    }
+
+    if (path === "/api/forgot" && method === "POST") {
+      const ip = clientIp(request);
+      const body = (await request.json().catch(() => ({}))) as { email?: string; turnstile?: string };
+      const email = (body.email ?? "").trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) return bad("enter a valid email address");
+      if (ip && !(await rateLimit(env, `forgot:ip:${ip}`, 6, 3_600_000))) {
+        return bad("too many reset requests from this network, try again later", 429);
+      }
+      if (!(await rateLimit(env, `forgot:email:${email}`, 3, 15 * 60_000))) {
+        return bad("a code was just sent, wait a few minutes", 429);
+      }
+      if (!(await verifyTurnstile(env, body.turnstile, ip))) return bad("verification failed, try again", 400);
+      const user = await first<{ id: string }>(
+        env,
+        "SELECT id FROM users WHERE email = ? AND verified = 1",
+        [email],
+      );
+      // Same answer either way: nobody learns which addresses have an account.
+      if (user) {
+        const code = newCode();
+        await run(
+          env,
+          "INSERT INTO email_codes (id, user_id, email, code_hash, purpose, expires_at, created_at) VALUES (?, ?, ?, ?, 'reset', ?, ?)",
+          [randomId("cod_"), user.id, email, await hashCode(code, user.id), Date.now() + 15 * 60_000, Date.now()],
+        );
+        const sent = await sendCode(env, email, code, "reset");
+        if (!sent.ok) return bad(`could not send the code: ${sent.error}`, 502);
+      }
+      return json({ ok: true, needsCode: true, email });
+    }
+
+    if (path === "/api/reset" && method === "POST") {
+      const ip = clientIp(request);
+      const body = (await request.json().catch(() => ({}))) as {
+        email?: string;
+        code?: string;
+        password?: string;
+      };
+      const email = (body.email ?? "").trim().toLowerCase();
+      const code = (body.code ?? "").trim();
+      const password = body.password ?? "";
+      if (!email || !/^\d{6}$/.test(code)) return bad("enter the 6 digit code");
+      if (password.length < 8) return bad("password must be at least 8 characters");
+      if (ip && !(await rateLimit(env, `reset:ip:${ip}`, 20, 3_600_000))) {
+        return bad("too many attempts, try again later", 429);
+      }
+      const user = await first<{ id: string }>(
+        env,
+        "SELECT id FROM users WHERE email = ? AND verified = 1",
+        [email],
+      );
+      if (!user) return bad("wrong code", 400);
+      const record = await first<{ id: string; code_hash: string; attempts: number; expires_at: number }>(
+        env,
+        "SELECT id, code_hash, attempts, expires_at FROM email_codes WHERE user_id = ? AND purpose = 'reset' ORDER BY created_at DESC LIMIT 1",
+        [user.id],
+      );
+      if (!record) return bad("request a new code", 400);
+      if (record.expires_at < Date.now()) return bad("that code has expired, request a new one", 400);
+      if (record.attempts >= 5) return bad("too many tries on this code, request a new one", 429);
+      const expected = await hashCode(code, user.id);
+      if (expected !== record.code_hash) {
+        await run(env, "UPDATE email_codes SET attempts = attempts + 1 WHERE id = ?", [record.id]);
+        return bad("wrong code", 400);
+      }
+      await resetPassword(env, user.id, password);
+      await run(env, "DELETE FROM email_codes WHERE user_id = ?", [user.id]);
+      const sid = await createSession(env, user.id, request.headers.get("user-agent"));
+      return json({ ok: true }, { headers: { "set-cookie": sessionCookie(sid) } });
     }
 
     if (path === "/api/admin/secret" && method === "POST") {

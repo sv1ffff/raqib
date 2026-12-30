@@ -112,16 +112,26 @@ export async function sendEmail(
   }
 }
 
-export async function sendCode(env: Env, to: string, code: string): Promise<SendResult> {
-  const subject = `raqib code: ${code}`;
-  const text = `Your raqib confirmation code is ${code}. It expires in 15 minutes.\n\nIf you did not sign up, ignore this email.`;
+export async function sendCode(
+  env: Env,
+  to: string,
+  code: string,
+  kind: "signup" | "reset" = "signup",
+): Promise<SendResult> {
+  const reset = kind === "reset";
+  const subject = reset ? `raqib password code: ${code}` : `raqib code: ${code}`;
+  const lead = reset ? "Your password reset code" : "Your confirmation code";
+  const tail = reset
+    ? "It expires in 15 minutes. If you did not ask to reset your password, ignore this email and your password stays as it is."
+    : "It expires in 15 minutes. If you did not sign up, ignore this email.";
+  const text = `${lead} is ${code}. ${tail}`;
   const html = `
   <div style="background:#0b0b0b;padding:32px;font-family:Inter,Helvetica,Arial,sans-serif;color:#f2f2f2">
     <div style="max-width:440px;margin:0 auto;background:#151515;border-radius:22px;padding:28px;border:1px solid rgba(255,255,255,0.08)">
       <p style="margin:0 0 18px;font-size:13px;letter-spacing:0.18em;text-transform:uppercase;color:#8b8b8b">raqib</p>
-      <p style="margin:0 0 10px;font-size:16px">Your confirmation code</p>
+      <p style="margin:0 0 10px;font-size:16px">${lead}</p>
       <p style="margin:0 0 20px;font-size:34px;font-weight:700;letter-spacing:0.22em;color:#c9f16c">${code}</p>
-      <p style="margin:0;font-size:13px;color:#8b8b8b">It expires in 15 minutes. If you did not sign up, ignore this email.</p>
+      <p style="margin:0;font-size:13px;color:#8b8b8b">${tail}</p>
     </div>
   </div>`;
   return sendEmail(env, to, subject, html, text);

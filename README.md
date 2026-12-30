@@ -21,6 +21,8 @@ raqib is open to anyone: sign up with an email and a password, and a six-digit c
 
 Every account gets three sites. Adding a fourth shows the upgrade button instead.
 
+Forgot the password? `/forgot` emails a six-digit code and `/reset` swaps it for a new password; every old session dies with the old password.
+
 Signups are protected by per-network and per-email rate limits, an emailed code, and a Cloudflare Turnstile check, so a script can't fill the database with accounts.
 
 ## What it checks
@@ -53,6 +55,8 @@ GET    /api/config                public signup config (Turnstile site key)
 POST   /api/signup                create an account, mails a six-digit code
 POST   /api/verify                confirm the code, opens the session
 POST   /api/resend-code
+POST   /api/forgot                mails a reset code
+POST   /api/reset                 code plus a new password, drops old sessions
 GET    /api/setup/status
 POST   /api/setup                 first-run owner account
 POST   /api/login  /api/logout

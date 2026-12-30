@@ -84,11 +84,23 @@ async function route() {
         const email = new URLSearchParams(location.search).get("email") ?? "";
         return renderAuth("verify", { email });
       }
+      if (path === "/forgot") return renderAuth("forgot");
+      if (path === "/reset") {
+        const email = new URLSearchParams(location.search).get("email") ?? "";
+        return renderAuth("reset", { email });
+      }
       if (path !== "/login") return navigate("/login", true);
       renderAuth("login");
       return;
     }
-    if (path === "/login" || path === "/setup" || path === "/signup" || path === "/verify") {
+    if (
+      path === "/login" ||
+      path === "/setup" ||
+      path === "/signup" ||
+      path === "/verify" ||
+      path === "/forgot" ||
+      path === "/reset"
+    ) {
       return navigate("/", true);
     }
 
@@ -183,12 +195,13 @@ function renderAuth(mode, options = {}) {
       .catch(() => {});
   }
 
-  if (mode === "verify") {
+  if (mode === "verify" || mode === "reset") {
     const resend = document.getElementById("resend");
     resend?.addEventListener("click", async () => {
       errorNode.textContent = "";
       try {
-        await api.resendCode({ email: options.email });
+        if (mode === "reset") await api.forgot({ email: options.email });
+        else await api.resendCode({ email: options.email });
         errorNode.style.color = "var(--lime)";
         errorNode.textContent = "New code sent.";
       } catch (error) {
@@ -206,6 +219,19 @@ function renderAuth(mode, options = {}) {
       if (mode === "verify") {
         const code = document.getElementById("auth-code").value.trim();
         await api.verify({ email: options.email, code });
+        navigate("/", true);
+        return;
+      }
+      if (mode === "forgot") {
+        const email = document.getElementById("auth-email").value.trim();
+        await api.forgot({ email });
+        navigate(`/reset?email=${encodeURIComponent(email)}`, true);
+        return;
+      }
+      if (mode === "reset") {
+        const code = document.getElementById("auth-code").value.trim();
+        const password = document.getElementById("auth-password").value;
+        await api.reset({ email: options.email, code, password });
         navigate("/", true);
         return;
       }

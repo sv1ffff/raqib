@@ -89,6 +89,18 @@ export async function createUser(
   return id;
 }
 
+export async function resetPassword(env: Env, userId: string, password: string): Promise<void> {
+  const salt = randomHex(16);
+  const hash = await pbkdf2(password, salt, ITERATIONS);
+  await run(
+    env,
+    "UPDATE users SET password_hash = ?, salt = ?, iterations = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?",
+    [hash, salt, ITERATIONS, userId],
+  );
+  // Every existing session dies with the old password.
+  await run(env, "DELETE FROM sessions WHERE user_id = ?", [userId]);
+}
+
 export async function verifyLogin(
   env: Env,
   email: string,

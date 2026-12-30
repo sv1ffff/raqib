@@ -423,30 +423,62 @@ export function authPage(mode, options = {}) {
   const isSetup = mode === "setup";
   const isSignup = mode === "signup";
   const isVerify = mode === "verify";
+  const isForgot = mode === "forgot";
+  const isReset = mode === "reset";
   const email = options.email ?? "";
-  const title = isSetup ? "Set up raqib" : isSignup ? "Create your account" : isVerify ? "Check your email" : "Welcome back";
+  const title = isSetup
+    ? "Set up raqib"
+    : isSignup
+      ? "Create your account"
+      : isVerify
+        ? "Check your email"
+        : isForgot
+          ? "Forgot your password"
+          : isReset
+            ? "Set a new password"
+            : "Welcome back";
   const sub = isSetup
     ? "This instance is yours. Choose the password you will sign in with."
     : isSignup
       ? "Watch up to three sites free. We will email you a code to confirm it is you."
       : isVerify
         ? `We sent a six digit code to ${esc(email)}. It expires in fifteen minutes.`
-        : "Sign in to watch your sites.";
+        : isForgot
+          ? "Type the address you signed up with and we will email you a six digit code."
+          : isReset
+            ? `We sent a six digit code to ${esc(email)}. Enter it with your new password.`
+            : "Sign in to watch your sites.";
 
-  const body = isVerify
-    ? `<form id="auth-form">
+  const codeForm = (label, submit, extra) => `<form id="auth-form">
         <label class="field"><span>Six digit code</span><input id="auth-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required autofocus /></label>
-        <button class="chip chip-action wide" type="submit">Confirm</button>
+        ${extra}
+        <button class="chip chip-action wide" type="submit">${submit}</button>
         <p class="auth-error" id="auth-error"></p>
         <button class="link-btn" type="button" id="resend">Send a new code</button>
+      </form>`;
+
+  const body = isVerify
+    ? codeForm("Six digit code", "Confirm", "")
+    : isForgot
+      ? `<form id="auth-form">
+        <label class="field"><span>Email</span><input id="auth-email" type="email" autocomplete="username" required /></label>
+        <button class="chip chip-action wide" type="submit">Send code</button>
+        <p class="auth-error" id="auth-error"></p>
+        <p class="auth-alt">Remembered it? <a href="/login">Sign in</a></p>
       </form>`
-    : `<form id="auth-form">
+      : isReset
+        ? codeForm(
+            "Six digit code",
+            "Set new password",
+            `<label class="field"><span>New password</span><input id="auth-password" type="password" autocomplete="new-password" required minlength="8" /></label>`,
+          )
+        : `<form id="auth-form">
         <label class="field"><span>Email</span><input id="auth-email" type="email" autocomplete="username" required value="${esc(isSetup ? "santadisx@gmail.com" : email)}" /></label>
         <label class="field"><span>Password</span><input id="auth-password" type="password" autocomplete="${isSignup || isSetup ? "new-password" : "current-password"}" required minlength="8" /></label>
         ${isSignup ? `<div id="turnstile" class="turnstile"></div>` : ""}
         <button class="chip chip-action wide" type="submit">${isSetup ? "Create account" : isSignup ? "Create account" : "Sign in"}</button>
         <p class="auth-error" id="auth-error"></p>
-        ${isSignup || isSetup ? "" : `<p class="auth-alt">No account yet? <a href="/signup">Create one</a></p>`}
+        ${isSignup || isSetup ? "" : `<p class="auth-alt">No account yet? <a href="/signup">Create one</a> &middot; <a href="/forgot">Forgot your password?</a></p>`}
       </form>`;
 
   return `
