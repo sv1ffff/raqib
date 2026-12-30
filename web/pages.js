@@ -180,7 +180,10 @@ export function sitesPage(sites) {
 }
 
 export function sitePage(data) {
-  const { site, ssl, seo, incidents, checks, uptime, links, series30 = [], days = [], latest, customChecks = [], maintenance = [], badge } = data;
+  const { site, ssl, seo, incidents, checks, uptime, links, series30 = [], days = [], latest, customChecks = [], maintenance = [], badge, security } = data;
+  const sec = security?.report;
+  const secHeaders = sec?.headers ?? [];
+  const secLeaks = (sec?.leaks ?? []).filter((leak) => leak.serious);
   const uptimeOf = (window) => (window && window.uptime !== null && window.uptime !== undefined ? pct(window.uptime) : "—");
   // Show the widest window that actually has checks in it, and say which one it is.
   const best = uptime.d30 ?? uptime.d7 ?? uptime.d1 ?? null;
@@ -401,6 +404,39 @@ export function sitePage(data) {
         <input name="interval_minutes" type="number" min="1" max="1440" value="5" />
         <button class="chip chip-action" type="submit">Add</button>
       </form>
+    </section>
+
+    <section class="card card-sites">
+      ${cardHead("Security", `<span class="ghost-btn">${security ? `${security.score}/100` : "first scan queued"}</span>`)}
+      ${
+        sec
+          ? `<div class="stat-strip">
+        <span><b>headers</b> ${secHeaders.filter((h) => h.ok).length}/${secHeaders.length}</span>
+        <span><b>mixed content</b> ${sec.mixed?.count ?? 0}</span>
+        <span><b>exposed files</b> ${secLeaks.length}</span>
+        <span><b>SPF</b> ${sec.email?.spf ? "yes" : "no"}</span>
+        <span><b>DMARC</b> ${sec.email?.dmarc ? "yes" : "no"}</span>
+        <span><b>domain</b> ${sec.domain?.days === null || sec.domain?.days === undefined ? "—" : `${sec.domain.days}d`}</span>
+      </div>
+      <div class="issue-list">
+        ${
+          secHeaders
+            .filter((h) => !h.ok)
+            .map((h) => `<span class="issue issue-medium">missing ${esc(h.name)}</span>`)
+            .join("") || `<span class="issue issue-ok">All five headers present</span>`
+        }
+        ${secLeaks.map((leak) => `<span class="issue issue-high">exposed ${esc(leak.path)}</span>`).join("")}
+        ${sec.mixed?.count ? `<span class="issue issue-medium">${sec.mixed.count} http asset${sec.mixed.count === 1 ? "" : "s"} on an https page</span>` : ""}
+      </div>
+      <div class="kv">
+        <span>Registrar</span><b>${esc(sec.domain?.registrar || "not reported")}</b>
+        <span>Expires</span><b>${sec.domain?.expiresAt ? new Date(sec.domain.expiresAt).toISOString().slice(0, 10) : "not reported"}</b>
+        <span>SPF</span><b>${esc((sec.email?.spf || "none").slice(0, 46))}</b>
+        <span>DMARC</span><b>${esc((sec.email?.dmarc || "none").slice(0, 46))}</b>
+        <span>Scanned</span><b>${timeAgo(security.ts)}</b>
+      </div>`
+          : `<div class="empty">The first security scan runs within the day.</div>`
+      }
     </section>
 
     <section class="card card-sites">

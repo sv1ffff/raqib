@@ -180,4 +180,12 @@ export const SCHEMA_STATEMENTS = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_custom_site ON custom_checks (site_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS security_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    score INTEGER,
+    data TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_security_site_ts ON security_snapshots (site_id, ts)`,
 ];

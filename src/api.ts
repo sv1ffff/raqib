@@ -1054,6 +1054,12 @@ async function siteDetail(env: Env, site: Site) {
   const hourFrom = Math.floor((now - 30 * DAY) / 3_600_000);
   const dayFrom = Math.floor((now - 30 * DAY) / 86_400_000);
 
+  const security = await first<{ ts: number; score: number; data: string }>(
+    env,
+    "SELECT ts, score, data FROM security_snapshots WHERE site_id = ? ORDER BY ts DESC LIMIT 1",
+    [site.id],
+  );
+
   const [uptimeRows, series, daily, customChecks, windows] = await select<
     [
       { window: string; total: number; ok: number; sum_latency: number }[],
@@ -1146,6 +1152,9 @@ async function siteDetail(env: Env, site: Site) {
     },
     customChecks,
     maintenance: windows,
+    security: security
+      ? { ts: security.ts, score: security.score, report: JSON.parse(security.data || "{}") }
+      : null,
     links: {
       counts: Object.fromEntries(linkCounts.map((row) => [row.status, row.n])),
       broken: brokenLinks,

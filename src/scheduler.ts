@@ -1,5 +1,6 @@
 import { all, batch, first, run } from "./db";
 import { auditSeo, checkHttp, checkLink, checkSsl, extractLinks, hostOf, runCustomCheck } from "./checks";
+import { auditSecurity } from "./security";
 import { alertsPaused, deliverAlert, getSettings, randomId, type Settings } from "./alerts";
 import type { CustomCheck, Env, Incident, Site } from "./types";
 
@@ -27,6 +28,7 @@ export async function runScheduler(env: Env): Promise<void> {
     ["seo", () => seoPass(env, now, settingsFor)],
     ["links", () => linkPass(env, now, settingsFor)],
     ["custom", () => customPass(env, now, settingsFor)],
+    ["security", () => securityPass(env, now, settingsFor)],
     ["backfill", () => backfillRollups(env)],
     ["prune", () => prune(env, now)],
   ];
@@ -486,6 +488,58 @@ async function mapLimit<T>(items: T[], limit: number, job: (item: T) => Promise<
     }
   });
   await Promise.all(workers);
+}
+
+/* ------------------------------- security ------------------------------- */
+
+async function securityPass(env: Env, now: number, settingsFor: SettingsLookup) {
+  const due = await all<Site>(
+    env,
+    "SELECT * FROM sites WHERE enabled = 1 AND (next_security_at IS NULL OR next_security_at <= ?) ORDER BY COALESCE(next_security_at, 0) LIMIT 2",
+    [now],
+  );
+  await mapLimit(due, 1, async (site) => {
+    const report = await auditSecurity(site.url);
+    await run(env, "UPDATE sites SET next_security_at = ? WHERE id = ?", [Date.now() + 86_400_000, site.id]);
+    if (!report.ok) return;
+
+    await run(
+      env,
+      "INSERT INTO security_snapshots (site_id, ts, score, data) VALUES (?, ?, ?, ?)",
+      [site.id, Date.now(), report.score, JSON.stringify(report)],
+    );
+
+    const serious = report.leaks.filter((leak) => leak.serious);
+    const open = await first<Incident>(
+      env,
+      "SELECT * FROM incidents WHERE site_id = ? AND kind = 'security' AND resolved_at IS NULL",
+      [site.id],
+    );
+
+    if (serious.length && !open) {
+      const pause = await alertsPaused(env, site.user_id, site.id, Date.now());
+      if (pause.paused) return;
+      const settings = await settingsFor(site.user_id);
+      const id = randomId("inc_");
+      const summary = `${serious.length} file${serious.length === 1 ? "" : "s"} exposed: ${serious
+        .map((leak) => leak.path)
+        .slice(0, 3)
+        .join(", ")}`;
+      await run(
+        env,
+        "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'security', 'critical', ?, ?, ?)",
+        [id, site.id, summary, Date.now(), JSON.stringify({ leaks: serious })],
+      );
+      await deliverAlert(env, settings, {
+        siteId: site.id,
+        incidentId: id,
+        title: `${site.name} is exposing files`,
+        text: `🔴 <b>${escapeHtml(site.name)}</b> is serving files it should not\n${escapeHtml(summary)}`,
+      });
+    } else if (!serious.length && open) {
+      await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
+    }
+  });
 }
 
 /* ------------------------------- backfill ------------------------------- */
