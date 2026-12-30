@@ -18,10 +18,21 @@ export default {
     const body = asset.b64
       ? Uint8Array.from(atob(asset.body), (c) => c.charCodeAt(0))
       : asset.body;
+    // The app shell is never cached so a deploy lands immediately; the files it
+    // references carry ?v=<build>, so they can be cached hard.
+    const versioned = url.searchParams.has("v");
+    const cache =
+      path === "/og.png"
+        ? "public, max-age=3600"
+        : path === "/index.html"
+          ? "no-store"
+          : versioned
+            ? "public, max-age=31536000, immutable"
+            : "public, max-age=300";
     return new Response(body, {
       headers: {
         "content-type": asset.type,
-        "cache-control": path === "/og.png" ? "public, max-age=3600" : "no-store",
+        "cache-control": cache,
         "x-content-type-options": "nosniff",
       },
     });

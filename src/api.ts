@@ -1,4 +1,4 @@
-import { all, batch, first, run } from "./db";
+import { all, batch, first, run, select } from "./db";
 import {
   clearCookie,
   createSession,
@@ -390,7 +390,16 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
 
     if (path === "/api/me" && method === "GET") {
       return json({
-        user: user ? { id: user.id, email: user.email, plan: user.plan, siteLimit: user.site_limit } : null,
+        user: user
+          ? {
+              id: user.id,
+              email: user.email,
+              name: user.name ?? null,
+              handle: user.handle ?? null,
+              plan: user.plan,
+              siteLimit: user.site_limit,
+            }
+          : null,
       });
     }
 
@@ -704,59 +713,62 @@ async function overview(env: Env, userId: string) {
   const now = Date.now();
   const since24 = now - DAY;
   const since7 = now - 7 * DAY;
+  const mine = "(SELECT id FROM sites WHERE user_id = ?)";
 
-  const sites = await all<Site>(env, "SELECT * FROM sites WHERE user_id = ? ORDER BY sort_order, created_at", [userId]);
+  // One round trip to the database object instead of eight.
+  const [sites, uptimeRows, hourly, recent, bars, incidents, sslRows, alerts] = await select<
+    [
+      Site[],
+      { total: number; ok: number; latency: number | null }[],
+      { bucket: number; avg: number }[],
+      { site_id: string; ok: number; latency_ms: number | null }[],
+      { site_id: string; avg: number; n: number }[],
+      {
+        id: string;
+        site_id: string;
+        kind: string;
+        severity: string;
+        summary: string;
+        started_at: number;
+        resolved_at: number | null;
+        site_name: string;
+      }[],
+      { site_id: string; not_after: number | null; ok: number }[],
+      { id: string; ts: number; title: string; text: string; ok: number; channel: string; site_id: string }[],
+    ]
+  >(env, [
+    { sql: "SELECT * FROM sites WHERE user_id = ? ORDER BY sort_order, created_at", params: [userId] },
+    {
+      sql: `SELECT COUNT(*) AS total, SUM(ok) AS ok, AVG(latency_ms) AS latency FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN ${mine}`,
+      params: [since24, userId],
+    },
+    {
+      sql: `SELECT CAST(ts / 3600000 AS INTEGER) AS bucket, AVG(latency_ms) AS avg FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN ${mine} GROUP BY bucket ORDER BY bucket`,
+      params: [since24, userId],
+    },
+    {
+      sql: `SELECT site_id, ok, latency_ms FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN ${mine} ORDER BY ts DESC LIMIT 500`,
+      params: [since24, userId],
+    },
+    {
+      sql: `SELECT site_id, AVG(latency_ms) AS avg, COUNT(*) AS n FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN ${mine} GROUP BY site_id`,
+      params: [since24, userId],
+    },
+    {
+      sql: "SELECT i.*, s.name AS site_name FROM incidents i JOIN sites s ON s.id = i.site_id WHERE i.started_at >= ? AND s.user_id = ? ORDER BY i.started_at DESC LIMIT 40",
+      params: [since7, userId],
+    },
+    {
+      sql: "SELECT c.site_id, c.not_after, c.ok FROM ssl_certs c JOIN sites s ON s.id = c.site_id WHERE s.user_id = ?",
+      params: [userId],
+    },
+    {
+      sql: "SELECT a.id, a.ts, a.title, a.text, a.ok, a.channel, a.site_id FROM alerts a JOIN sites s ON s.id = a.site_id WHERE s.user_id = ? ORDER BY a.ts DESC LIMIT 8",
+      params: [userId],
+    },
+  ]);
 
-  const uptimeRow = await first<{ total: number; ok: number; latency: number | null }>(
-    env,
-    "SELECT COUNT(*) AS total, SUM(ok) AS ok, AVG(latency_ms) AS latency FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN (SELECT id FROM sites WHERE user_id = ?)",
-    [since24, userId],
-  );
-
-  const hourly = await all<{ bucket: number; avg: number }>(
-    env,
-    "SELECT CAST(ts / 3600000 AS INTEGER) AS bucket, AVG(latency_ms) AS avg FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN (SELECT id FROM sites WHERE user_id = ?) GROUP BY bucket ORDER BY bucket",
-    [since24, userId],
-  );
-
-  const recent = await all<{ site_id: string; ok: number; latency_ms: number | null }>(
-    env,
-    "SELECT site_id, ok, latency_ms FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN (SELECT id FROM sites WHERE user_id = ?) ORDER BY ts DESC LIMIT 500",
-    [since24, userId],
-  );
-
-  const bars = await all<{ site_id: string; avg: number; n: number }>(
-    env,
-    "SELECT site_id, AVG(latency_ms) AS avg, COUNT(*) AS n FROM checks WHERE kind = 'http' AND ts >= ? AND site_id IN (SELECT id FROM sites WHERE user_id = ?) GROUP BY site_id",
-    [since24, userId],
-  );
-
-  const incidents = await all<{
-    id: string;
-    site_id: string;
-    kind: string;
-    severity: string;
-    summary: string;
-    started_at: number;
-    resolved_at: number | null;
-    site_name: string;
-  }>(
-    env,
-    "SELECT i.*, s.name AS site_name FROM incidents i JOIN sites s ON s.id = i.site_id WHERE i.started_at >= ? AND s.user_id = ? ORDER BY i.started_at DESC LIMIT 40",
-    [since7, userId],
-  );
-
-  const sslRows = await all<{ site_id: string; not_after: number | null; ok: number }>(
-    env,
-    "SELECT c.site_id, c.not_after, c.ok FROM ssl_certs c JOIN sites s ON s.id = c.site_id WHERE s.user_id = ?",
-    [userId],
-  );
-
-  const alerts = await all(
-    env,
-    "SELECT a.id, a.ts, a.title, a.text, a.ok, a.channel, a.site_id FROM alerts a JOIN sites s ON s.id = a.site_id WHERE s.user_id = ? ORDER BY a.ts DESC LIMIT 8",
-    [userId],
-  );
+  const uptimeRow = uptimeRows[0];
 
   const siteList = sites.map((site) => {
     const ssl = sslRows.find((row) => row.site_id === site.id);

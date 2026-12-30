@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { api, onMutation } from "./api.js";
 import {
   alertsPage,
   authPage,
@@ -7,7 +7,7 @@ import {
   sitePage,
   sitesPage,
 } from "./pages.js";
-import { esc } from "./ui.js";
+import { esc, hostOf, initials } from "./ui.js";
 
 const root = document.getElementById("app");
 
@@ -21,12 +21,15 @@ const icons = {
   box: `<svg viewBox="0 0 24 24"><path d="M4 8.5 12 4l8 4.5v7L12 20l-8-4.5v-7Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M4 8.5 12 13l8-4.5M12 13v7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`,
 };
 
-function shell(active, content) {
+function shell(active, content, user) {
   const tabIcons = { overview: icons.box, sites: icons.globe, alerts: icons.bell, settings: icons.gear };
   const tab = (href, label, key) =>
     `<a class="tab ${active === key ? "active" : ""}" href="${href}">${tabIcons[key] ?? ""}${label}</a>`;
   const railItem = (href, key, icon, title) =>
     `<a class="rail-btn ${active === key ? "active" : ""}" href="${href}" title="${title}" aria-label="${title}">${icon}</a>`;
+  const local = String(user?.email ?? "").split("@")[0].split("+")[0];
+  const displayName = user?.name || local.replace(/[._-]+/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase()) || "Member";
+  const displayHandle = "@" + (user?.handle || local || "member");
   return `
   <div class="shell">
     <header class="topbar">
@@ -40,8 +43,8 @@ function shell(active, content) {
       <div class="topbar-right">
         <button class="round-btn" id="search-btn" title="Search sites">${icons.search}</button>
         <div class="profile">
-          <div class="profile-text"><strong>Saif Fikry</strong><span>@sv1ffff</span></div>
-          <span class="avatar avatar-lg">SF<i class="profile-dot"></i></span>
+          <div class="profile-text"><strong>${esc(displayName)}</strong><span>${esc(displayHandle)}</span></div>
+          <span class="avatar avatar-lg">${esc(initials(displayName))}<i class="profile-dot"></i></span>
         </div>
       </div>
     </header>
@@ -62,6 +65,29 @@ function authShell(content) {
   return `<div class="auth-bg">${content}</div>`;
 }
 
+/* Session facts stay put for the life of the page; page data is served from
+   memory the moment a route renders, then refreshed in the background. */
+let sessionCache = null;
+let setupCache = null;
+const pageCache = new Map();
+let routeToken = 0;
+
+function clearPageCache() {
+  pageCache.clear();
+}
+
+async function renderPage(key, fetcher, render) {
+  const token = routeToken;
+
+  const cached = pageCache.get(key);
+  if (cached !== undefined) render(cached);
+  const fresh = await fetcher();
+  if (token !== routeToken) return;
+  const changed = cached === undefined || JSON.stringify(fresh) !== JSON.stringify(cached);
+  pageCache.set(key, fresh);
+  if (changed) render(fresh);
+}
+
 function navigate(path, replace = false) {
   if (replace) history.replaceState({}, "", path);
   else history.pushState({}, "", path);
@@ -70,14 +96,17 @@ function navigate(path, replace = false) {
 
 async function route() {
   const path = location.pathname;
+  const token = ++routeToken;
   try {
-    const setup = await api.setupStatus();
+    const setup = setupCache ?? (setupCache = await api.setupStatus());
+    if (token !== routeToken) return;
     if (setup.needsSetup) {
       if (path !== "/setup") return navigate("/setup", true);
       renderAuth("setup");
       return;
     }
-    const me = await api.me();
+    const me = sessionCache ?? (sessionCache = await api.me());
+    if (token !== routeToken) return;
     if (!me.user) {
       if (path === "/signup") return renderAuth("signup");
       if (path === "/verify") {
@@ -105,40 +134,50 @@ async function route() {
     }
 
     if (path === "/" || path === "") {
-      const data = await api.overview();
-      root.innerHTML = shell("overview", overviewPage(data));
-      wireOverview();
+      await renderPage("/", () => api.overview(), (data) => {
+        root.innerHTML = shell("overview", overviewPage(data), me.user);
+        wireOverview();
+      });
       return;
     }
     if (path === "/sites") {
-      const data = await api.sites();
-      root.innerHTML = shell("sites", sitesPage(data.sites));
-      wireSites();
+      await renderPage("/sites", () => api.sites(), (data) => {
+        root.innerHTML = shell("sites", sitesPage(data.sites), me.user);
+        wireSites();
+      });
       return;
     }
     const siteMatch = /^\/sites\/(.+)$/.exec(path);
     if (siteMatch) {
-      const data = await api.site(siteMatch[1]);
-      root.innerHTML = shell("sites", sitePage(data));
-      wireSite(data.site);
+      await renderPage(path, () => api.site(siteMatch[1]), (data) => {
+        root.innerHTML = shell("sites", sitePage(data), me.user);
+        wireSite(data.site);
+      });
       return;
     }
     if (path === "/alerts") {
-      const data = await api.alerts();
-      root.innerHTML = shell("alerts", alertsPage(data.alerts));
+      await renderPage("/alerts", () => api.alerts(), (data) => {
+        root.innerHTML = shell("alerts", alertsPage(data.alerts), me.user);
+      });
       api.markAlertsRead().catch(() => {});
       return;
     }
     if (path === "/settings") {
-      const data = await api.settings();
-      const me = await api.me();
-      root.innerHTML = shell("settings", settingsPage(data.settings, me.user));
-      wireSettings();
+      await renderPage("/settings", () => api.settings(), (data) => {
+        root.innerHTML = shell("settings", settingsPage(data.settings, me.user), me.user);
+        wireSettings();
+      });
       return;
     }
+
     navigate("/", true);
   } catch (error) {
-    if (error.status === 401) return navigate("/login", true);
+    if (error.status === 401) {
+      sessionCache = null;
+      setupCache = null;
+      clearPageCache();
+      return navigate("/login", true);
+    }
     root.innerHTML = shell("", `<div class="card card-full"><div class="empty">${esc(error.message)}</div></div>`);
   }
 }
@@ -367,16 +406,13 @@ function siteSettingsDialog(site) {
 /* ------------------------------- wiring --------------------------------- */
 
 function wireOverview() {
-  document.getElementById("refresh-btn")?.addEventListener("click", () => route());
+  document.getElementById("refresh-btn")?.addEventListener("click", () => {
+    clearPageCache();
+    route();
+  });
   document.getElementById("add-site-btn")?.addEventListener("click", addSiteDialog);
   document.getElementById("add-site-rail")?.addEventListener("click", addSiteDialog);
-  document.getElementById("search-btn")?.addEventListener("click", () => {
-    const query = prompt("Filter sites by name");
-    if (!query) return;
-    document.querySelectorAll(".site-row").forEach((row) => {
-      row.style.display = row.textContent.toLowerCase().includes(query.toLowerCase()) ? "" : "none";
-    });
-  });
+  /* the search button is wired once, globally, at the bottom of this file */
 }
 
 function wireSites() {
@@ -446,3 +482,90 @@ route();
 setInterval(() => {
   if (location.pathname === "/" && document.visibilityState === "visible") route();
 }, 60_000);
+
+
+
+
+/* --------------------------------- search -------------------------------- */
+
+async function searchDialog() {
+  let sites = [];
+  try {
+    sites = (await api.sites()).sites;
+  } catch {
+    sites = [];
+  }
+  openDialog(
+    `<div class="dialog-body">
+      <h3>Search sites</h3>
+      <label class="field"><span>Name or address</span><input id="search-input" placeholder="ronqa, saiff.cyou" autocomplete="off" /></label>
+      <div class="search-results" id="search-results"></div>
+      <div class="row-actions"><button class="chip" type="button" data-close>Close</button></div>
+    </div>`,
+    (dialog) => {
+      const input = dialog.querySelector("#search-input");
+      const list = dialog.querySelector("#search-results");
+      const draw = () => {
+        const q = input.value.trim().toLowerCase();
+        const matches = sites
+          .filter((site) => !q || site.name.toLowerCase().includes(q) || site.url.toLowerCase().includes(q))
+          .slice(0, 8);
+        list.innerHTML = matches.length
+          ? matches
+              .map(
+                (site) => `<a class="site-row" href="/sites/${esc(site.id)}" data-id="${esc(site.id)}">
+                  <span class="site-main"><strong>${esc(site.name)}</strong><span>${esc(hostOf(site.url))}</span></span>
+                  <span class="site-meta">${site.status === "up" ? "Up" : site.status === "down" ? "Down" : site.status === "slow" ? "Slow" : "—"}</span>
+                </a>`,
+              )
+              .join("")
+          : `<p class="hint">${sites.length ? "No site matches that." : "No sites yet."}</p>`;
+      };
+      input.addEventListener("input", draw);
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          const first = list.querySelector("a[data-id]");
+          if (first) first.click();
+        }
+      });
+      list.addEventListener("click", (event) => {
+        const link = event.target.closest("a[data-id]");
+        if (!link) return;
+        event.preventDefault();
+        dialog.close();
+        navigate(`/sites/${link.dataset.id}`);
+      });
+      dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+      draw();
+      setTimeout(() => input.focus(), 30);
+    },
+  );
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("#search-btn");
+  if (!button) return;
+  event.preventDefault();
+  searchDialog();
+});
+
+/* Internal links navigate in place instead of reloading the document. */
+document.addEventListener("click", (event) => {
+  if (event.defaultPrevented || event.button !== 0) return;
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const link = event.target.closest("a");
+  if (!link) return;
+  const href = link.getAttribute("href");
+  if (!href || link.target === "_blank" || link.hasAttribute("download")) return;
+  if (!href.startsWith("/")) return;
+  if (href === location.pathname + location.search) {
+    event.preventDefault();
+    return;
+  }
+  event.preventDefault();
+  navigate(href);
+});
+
+/* Anything that changes data on the server invalidates what we remember. */
+onMutation(clearPageCache);

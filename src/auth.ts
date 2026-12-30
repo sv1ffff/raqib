@@ -30,9 +30,22 @@ async function pbkdf2(password: string, salt: string, iterations: number): Promi
   return toHex(bits);
 }
 
+export function deriveIdentity(email: string): { name: string; handle: string } {
+  const local = email.split("@")[0].split("+")[0];
+  const handle = local.replace(/[^a-z0-9._-]/gi, "").toLowerCase() || "member";
+  const name =
+    local
+      .replace(/[._-]+/g, " ")
+      .trim()
+      .replace(/\b[a-z]/g, (c) => c.toUpperCase()) || "Member";
+  return { name, handle };
+}
+
 export type User = {
   id: string;
   email: string;
+  name: string | null;
+  handle: string | null;
   password_hash: string;
   salt: string;
   iterations: number;
@@ -65,9 +78,10 @@ export async function createUser(
   const hash = await pbkdf2(password, salt, ITERATIONS);
   const id = "usr_" + randomHex(8);
   const now = Date.now();
+  const identity = deriveIdentity(email);
   await run(
     env,
-    "INSERT INTO users (id, email, password_hash, salt, iterations, role, created_at, verified, plan, site_limit, signup_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'free', ?, ?)",
+    "INSERT INTO users (id, email, password_hash, salt, iterations, role, created_at, verified, plan, site_limit, signup_ip, name, handle) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'free', ?, ?, ?, ?)",
     [
       id,
       email.toLowerCase(),
@@ -79,6 +93,8 @@ export async function createUser(
       options.verified === false ? 0 : 1,
       options.siteLimit ?? 3,
       options.signupIp ?? null,
+      identity.name,
+      identity.handle,
     ],
   );
   await run(
@@ -150,7 +166,15 @@ export async function destroySession(env: Env, sessionId: string): Promise<void>
 export async function sessionUser(
   env: Env,
   sessionId: string | null,
-): Promise<{ id: string; email: string; verified: number; plan: string; site_limit: number } | null> {
+): Promise<{
+  id: string;
+  email: string;
+  verified: number;
+  plan: string;
+  site_limit: number;
+  name: string | null;
+  handle: string | null;
+} | null> {
   if (!sessionId) return null;
   const row = await first<{
     id: string;
@@ -158,10 +182,12 @@ export async function sessionUser(
     verified: number;
     plan: string;
     site_limit: number;
+    name: string | null;
+    handle: string | null;
     expires_at: number;
   }>(
     env,
-    "SELECT u.id AS id, u.email AS email, u.verified AS verified, u.plan AS plan, u.site_limit AS site_limit, s.expires_at AS expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
+    "SELECT u.id AS id, u.email AS email, u.verified AS verified, u.plan AS plan, u.site_limit AS site_limit, u.name AS name, u.handle AS handle, s.expires_at AS expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?",
     [sessionId],
   );
   if (!row) return null;
@@ -175,6 +201,8 @@ export async function sessionUser(
     verified: row.verified ?? 1,
     plan: row.plan ?? "free",
     site_limit: row.site_limit ?? 3,
+    name: row.name ?? null,
+    handle: row.handle ?? null,
   };
 }
 

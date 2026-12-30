@@ -4,7 +4,8 @@ import type { Env } from "./types";
 type Op =
   | { op: "all"; sql: string; params?: unknown[] }
   | { op: "run"; sql: string; params?: unknown[] }
-  | { op: "batch"; statements: { sql: string; params?: unknown[] }[] };
+  | { op: "batch"; statements: { sql: string; params?: unknown[] }[] }
+  | { op: "multi"; statements: { sql: string; params?: unknown[] }[] };
 
 function clean(params: unknown[] = []): unknown[] {
   return params.map((p) => {
@@ -42,6 +43,8 @@ export class RaqibDB implements DurableObject {
       ["users", "plan TEXT NOT NULL DEFAULT 'free'"],
       ["users", "site_limit INTEGER NOT NULL DEFAULT 3"],
       ["users", "signup_ip TEXT"],
+      ["users", "name TEXT"],
+      ["users", "handle TEXT"],
     ];
     for (const [table, column] of columns) {
       try {
@@ -70,6 +73,13 @@ export class RaqibDB implements DurableObject {
       if (payload.op === "run") {
         const cursor = sql.exec(payload.sql, ...clean(payload.params));
         return Response.json({ rowsWritten: cursor.rowsWritten });
+      }
+      if (payload.op === "multi") {
+        const out: unknown[][] = [];
+        for (const statement of payload.statements) {
+          out.push([...sql.exec(statement.sql, ...clean(statement.params))]);
+        }
+        return Response.json({ results: out });
       }
       if (payload.op === "batch") {
         const out: unknown[][] = [];
@@ -126,6 +136,15 @@ export async function run(
   params: unknown[] = [],
 ): Promise<void> {
   await call(env, { op: "run", sql, params });
+}
+
+/** Several reads in a single round trip to the object. */
+export async function select<T extends unknown[]>(
+  env: Env,
+  statements: { sql: string; params?: unknown[] }[],
+): Promise<T> {
+  const body = await call<{ results: unknown[] }>(env, { op: "multi", statements });
+  return (body.results ?? []) as T;
 }
 
 export async function batch(

@@ -1,3 +1,9 @@
+let onWrite = null;
+
+export function onMutation(fn) {
+  onWrite = fn;
+}
+
 async function req(path, options = {}) {
   const response = await fetch(path, {
     credentials: "same-origin",
@@ -15,6 +21,9 @@ async function req(path, options = {}) {
     error.status = response.status;
     throw error;
   }
+  // Marking alerts as read does not change what any page shows.
+  const write = (options.method ?? "GET").toUpperCase() !== "GET" && !path.startsWith("/api/alerts/read");
+  if (onWrite && write) onWrite();
   return data;
 }
 
