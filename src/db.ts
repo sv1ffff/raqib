@@ -47,7 +47,7 @@ export class RaqibDB implements DurableObject {
       ["users", "handle TEXT"],
       ["sites", "badge_token TEXT"],
       ["incidents", "ref TEXT"],
-      ["sites", "paused_until INTEGER"],
+      ["sites", "paused_until INTEGER"]
     ];
     for (const [table, column] of columns) {
       try {

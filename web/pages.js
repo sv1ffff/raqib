@@ -258,6 +258,7 @@ export function sitePage(data) {
         <span>Issuer</span><b>${esc(ssl?.issuer || "not reported")}</b>
         <span>Checked</span><b>${timeAgo(ssl?.checked_at)}</b>
         <span>Warning</span><b>${site.ssl_warn_days} days before</b>
+        <span>TLS version</span><b class="muted">not observable from here</b>
       </div>
     </section>
 

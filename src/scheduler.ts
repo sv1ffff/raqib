@@ -194,7 +194,7 @@ async function sslPass(env: Env, now: number, settingsFor: SettingsLookup) {
     [now, SSL_BATCH],
   );
 
-  for (const site of due) {
+  await mapLimit(due, 2, async (site) => {
     const host = hostOf(site.url);
     const result = await checkSsl(host);
     const next = Date.now() + 12 * 3_600_000;
@@ -206,7 +206,7 @@ async function sslPass(env: Env, now: number, settingsFor: SettingsLookup) {
         "INSERT INTO ssl_certs (site_id, not_after, issuer, checked_at, ok, note) VALUES (?, NULL, NULL, ?, 0, ?) ON CONFLICT(site_id) DO UPDATE SET checked_at = excluded.checked_at, ok = 0, note = excluded.note",
         [site.id, Date.now(), result.note ?? "unavailable"],
       );
-      continue;
+      return;
     }
 
     await run(
@@ -255,7 +255,7 @@ async function sslPass(env: Env, now: number, settingsFor: SettingsLookup) {
     } else if (open) {
       await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
     }
-  }
+  });
 }
 
 /* --------------------------------- SEO -------------------------------- */
