@@ -414,8 +414,8 @@ export function sitePage(data) {
         <span><b>headers</b> ${secHeaders.filter((h) => h.ok).length}/${secHeaders.length}</span>
         <span><b>mixed content</b> ${sec.mixed?.count ?? 0}</span>
         <span><b>exposed files</b> ${secLeaks.length}</span>
-        <span><b>SPF</b> ${sec.email?.spf ? "yes" : "no"}</span>
-        <span><b>DMARC</b> ${sec.email?.dmarc ? "yes" : "no"}</span>
+        <span><b>mail</b> ${sec.email?.mailDomain ? (sec.email?.spf ? "SPF ok" : "no SPF") : "not a mail domain"}</span>
+        <span><b>DMARC</b> ${sec.email?.mailDomain ? (sec.email?.dmarc ? "yes" : "no") : "—"}</span>
         <span><b>domain</b> ${sec.domain?.days === null || sec.domain?.days === undefined ? "—" : `${sec.domain.days}d`}</span>
       </div>
       <div class="issue-list">
@@ -431,8 +431,9 @@ export function sitePage(data) {
       <div class="kv">
         <span>Registrar</span><b>${esc(sec.domain?.registrar || "not reported")}</b>
         <span>Expires</span><b>${sec.domain?.expiresAt ? new Date(sec.domain.expiresAt).toISOString().slice(0, 10) : "not reported"}</b>
-        <span>SPF</span><b>${esc((sec.email?.spf || "none").slice(0, 46))}</b>
-        <span>DMARC</span><b>${esc((sec.email?.dmarc || "none").slice(0, 46))}</b>
+        <span>MX</span><b>${sec.email?.mx?.length ? esc(sec.email.mx.slice(0, 2).join(", ").slice(0, 46)) : "none — this domain does not handle mail"}</b>
+        <span>SPF</span><b>${esc((sec.email?.spf || (sec.email?.mailDomain ? "none" : "not applicable")).slice(0, 46))}</b>
+        <span>DMARC</span><b>${esc((sec.email?.dmarc || (sec.email?.mailDomain ? "none" : "not applicable")).slice(0, 46))}</b>
         <span>Scanned</span><b>${timeAgo(security.ts)}</b>
       </div>`
           : `<div class="empty">The first security scan runs within the day.</div>`

@@ -18,7 +18,7 @@ export type SecurityReport = {
   headers: HeaderFinding[];
   mixed: { count: number; examples: string[] };
   leaks: LeakFinding[];
-  email: { spf: string | null; dmarc: string | null };
+  email: { spf: string | null; dmarc: string | null; mx: string[]; mailDomain: boolean };
   domain: { registrar: string | null; expiresAt: number | null; days: number | null };
   error: string | null;
 };
@@ -54,7 +54,7 @@ export async function auditSecurity(siteUrl: string): Promise<SecurityReport> {
     headers: [],
     mixed: { count: 0, examples: [] },
     leaks: [],
-    email: { spf: null, dmarc: null },
+    email: { spf: null, dmarc: null, mx: [], mailDomain: false },
     domain: { registrar: null, expiresAt: null, days: null },
     error: null,
   };
@@ -116,12 +116,18 @@ export async function auditSecurity(siteUrl: string): Promise<SecurityReport> {
   );
   report.leaks = probes;
 
-  const [spf, dmarc, domainInfo] = await Promise.all([
+  const [spf, dmarc, mx, domainInfo] = await Promise.all([
     lookupTxt(domain).then((rows) => rows.find((row) => /^v=spf1/i.test(row)) ?? null),
     lookupTxt(`_dmarc.${domain}`).then((rows) => rows.find((row) => /^v=DMARC1/i.test(row)) ?? null),
+    lookupMx(domain),
     lookupDomain(domain),
   ]);
-  report.email = { spf, dmarc };
+  // A domain with no MX and no SPF does not handle mail, so a missing SPF is not
+  // a misconfiguration there - it is a domain that simply does not send email.
+  // Reporting it would be a false alarm, and false alarms are how a monitor
+  // stops being believed.
+  const mailDomain = mx.length > 0 || spf !== null;
+  report.email = { spf, dmarc, mx, mailDomain };
   report.domain = domainInfo;
 
   const headerScore = report.headers.filter((h) => h.ok).length;
@@ -129,8 +135,8 @@ export async function auditSecurity(siteUrl: string): Promise<SecurityReport> {
   score -= (HEADERS.length - headerScore) * 7;
   if (report.mixed.count > 0) score -= 10;
   if (report.leaks.some((leak) => leak.serious)) score -= 45;
-  if (!spf) score -= 8;
-  if (!dmarc) score -= 12;
+  if (report.email.mailDomain && !spf) score -= 8;
+  if (report.email.mailDomain && !dmarc) score -= 12;
   if (domainInfo.days !== null && domainInfo.days < 30) score -= 20;
 
   return { ...report, ok: true, score: Math.max(0, Math.min(100, score)) };
@@ -150,6 +156,23 @@ async function lookupTxt(name: string): Promise<string[]> {
     return (body.Answer ?? [])
       .map((row) => (row.data ?? "").replace(/^"|"$/g, "").replace(/"\s*"/g, ""))
       .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function lookupMx(domain: string): Promise<string[]> {
+  try {
+    const response = await fetch(
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(domain)}&type=MX`,
+      { headers: { accept: "application/dns-json", "user-agent": USER_AGENT }, signal: AbortSignal.timeout(6000) },
+    );
+    if (!response.ok) {
+      await response.body?.cancel();
+      return [];
+    }
+    const body = (await response.json()) as { Answer?: { data?: string }[] };
+    return (body.Answer ?? []).map((row) => (row.data ?? "").trim()).filter(Boolean);
   } catch {
     return [];
   }
