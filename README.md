@@ -85,6 +85,8 @@ None of this is served by the app. It is the source artwork for the repo, the bo
 
 `scripts/make-bot-avatar.py` writes all five avatar files at once, so running it again overwrites both the rejected directions and the current candidates.
 
+The image scripts read Anton and Inter from `.fonts/`, which is not committed. Before running one, put the five files there from Google Fonts: `Anton-400.ttf`, `Inter-400.ttf`, `Inter-500.ttf`, `Inter-600.ttf`, `Inter-700.ttf`.
+
 ## Running it yourself
 
 ```bash
