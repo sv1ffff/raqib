@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.0 — 2026-12-30
+
+### Added
+
+- **Thirty days of uptime.** Hourly and daily rollups are written as each check lands, so the dashboard shows a percentage per site over a month and a response-time chart with a real time axis instead of a one-day sparkline. Raw checks stay for a week; existing history was folded into the rollups once on deploy.
+- **Status badges.** `/badge/<token>.svg` per site, cacheable for a minute. A badge says `up` only when the stored status is up and the last check is younger than three intervals; otherwise it says `unknown`, because a monitor that stopped watching is not a site that is fine.
+- **Maintenance windows.** Pause alerts per site or for every site, for thirty minutes up to a day. Checks keep running and keep being recorded; only incidents and alerts are suppressed, and they come back on their own.
+- **Custom checks.** A page must contain a phrase, an endpoint must return valid JSON (optionally containing a fragment), or a redirect must land on a given address. Each has its own interval, incident, run-now and delete.
+- **Delivery numbers.** TTFB separated from total, page weight, DNS time with the real A and AAAA answers, and the redirect chain with per-hop status and timing. Response time in the dashboard is now TTFB.
+- **Security scan**, once a day: CSP, HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, http assets on an https page, the usual leaky paths (`.env`, `.git/config`, `backup.sql` and the rest - a hit opens a critical incident), SPF, DMARC, and domain expiry and registrar from RDAP.
+- **Change detection.** Every check fingerprints the page (title, description, word count, a hash of the visible text, twelve sampled phrases) and the answer it got (server, headers, A and AAAA). Differences are stored with the old and the new value, and alerts name both. Body edits stay in the log; a page whose text is more than half replaced alerts, because that is what defacement looks like.
+- **What is new.** Each release is shown once to members who were already there when it shipped, and never to someone who joined after it.
+
+### Changed
+
+- Checks run six at a time instead of one after another, so one slow host no longer holds up the rest of the pass.
+- The certificate card states plainly that the TLS version, ALPN and the peer chain are not observable from a Worker, rather than showing an empty field.
+
+### Notes
+
+- Nothing here needs a paid API. DNS goes through 1.1.1.1, RDAP is public, and everything runs inside the free plan.
+
 ## 1.0.1 — 2026-12-30
 
 ### Fixed

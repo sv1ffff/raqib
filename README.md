@@ -27,6 +27,10 @@ Signups are protected by per-network and per-email rate limits, an emailed code,
 
 ## What it checks
 
+Checks run on their own cadences: uptime and response on a five minute default,
+certificates every twelve hours, SEO every six, a link crawl daily, a security
+scan daily, custom checks and change detection on every uptime check.
+
 | Check | What it does | Default cadence |
 | --- | --- | --- |
 | Uptime & latency | HTTP status, response time, redirects, bot-walled responses | every 5 minutes |
@@ -44,6 +48,41 @@ Every failed check opens an **incident**; the incident closes itself when the si
 - **Vanilla JavaScript + SVG** — the whole front end is hand-written, no framework, no build step; charts are drawn with SVG from real check history.
 
 No servers to pay for, no external database, no third-party monitoring service.
+
+## Badges
+
+Every site gets a public badge, shown on its page in the dashboard:
+
+```md
+![raqib](https://raqib.saiff.cyou/badge/<token>.svg)
+```
+
+It is cached for sixty seconds and it is deliberately allowed to say `unknown`:
+if the last check is older than three intervals the badge goes grey rather than
+claiming a site is up on stale information.
+
+## Maintenance windows
+
+Pause alerts for one site or for everything, for thirty minutes up to a day.
+Checks keep running and keep recording during a window; only incidents and
+alerts are suppressed, and they resume on their own when it ends.
+
+## Change detection
+
+Each check stores a fingerprint of the page and of the answer it got: title,
+description, word count, a hash of the visible text and twelve sampled phrases,
+plus the server header, the security headers and the A and AAAA records. The
+next check compares them and records what moved, old value and new value.
+Server, DNS, header and title changes alert; body edits stay in the change log
+unless more than half the page's text was replaced, which is treated as
+defacement and alerts.
+
+## What it cannot see
+
+A Cloudflare Worker cannot open a raw TLS socket, so the negotiated TLS
+version, ALPN, the peer certificate chain and the connect/TLS split are not
+observable from here, and neither is HTTP/3. The certificate card says so
+rather than showing a blank field.
 
 ## API
 
