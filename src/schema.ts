@@ -133,4 +133,51 @@ export const SCHEMA_STATEMENTS = [
     ok INTEGER,
     note TEXT
   )`,
+  `CREATE TABLE IF NOT EXISTS rollup_hourly (
+    site_id TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    total INTEGER NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 0,
+    sum_latency INTEGER NOT NULL DEFAULT 0,
+    max_latency INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, hour)
+  )`,
+  `CREATE TABLE IF NOT EXISTS rollup_daily (
+    site_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    total INTEGER NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 0,
+    sum_latency INTEGER NOT NULL DEFAULT 0,
+    max_latency INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site_id, day)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_rollup_hour ON rollup_hourly (hour)`,
+  `CREATE TABLE IF NOT EXISTS maintenance (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    site_id TEXT,
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER NOT NULL,
+    note TEXT,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_maintenance_window ON maintenance (user_id, starts_at, ends_at)`,
+  `CREATE TABLE IF NOT EXISTS custom_checks (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    url TEXT NOT NULL,
+    expect TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    interval_minutes INTEGER NOT NULL DEFAULT 5,
+    next_at INTEGER NOT NULL,
+    last_ok INTEGER,
+    last_note TEXT,
+    last_at INTEGER,
+    last_ms INTEGER,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_custom_site ON custom_checks (site_id, created_at)`,
 ];
