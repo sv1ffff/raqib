@@ -802,6 +802,9 @@ export async function runCustomCheck(
       const result = await checkHttp(url);
       const finalUrl = result.finalUrl ?? url;
       const landed = !want || trimSlash(finalUrl) === trimSlash(want) || trimSlash(finalUrl).startsWith(trimSlash(want));
+      if (result.wall) {
+        return { ok: true, note: "behind bot protection", ms: Date.now() - started, status: result.status, finalUrl };
+      }
       return {
         ok: result.ok && landed,
         note: landed ? `landed on ${finalUrl}` : `landed on ${finalUrl}, expected ${want}`,
@@ -823,6 +826,11 @@ export async function runCustomCheck(
     const status = response.status;
     const text = (await response.text()).slice(0, MAX_HTML_BYTES);
     const reachable = status >= 200 && status < 400;
+    if (detectWall(status, response.headers, text).wall) {
+      // The page never arrived, so neither its phrase nor its JSON can be
+      // judged. Calling that a failed check would be an alarm about a wall.
+      return { ok: true, note: "behind bot protection", ms: Date.now() - started, status, finalUrl: response.url };
+    }
 
     if (kind === "json") {
       let parsed = true;

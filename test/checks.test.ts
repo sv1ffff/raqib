@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { auditSeo, checkHttp, checkLink, crawlLinks, describeError, detectWall, extractLinks, hostOf } from "../src/checks";
+import { auditSeo, checkHttp, checkLink, crawlLinks, describeError, detectWall, extractLinks, hostOf, runCustomCheck } from "../src/checks";
 
 type Routes = Record<string, () => Response | Promise<Response>>;
 
@@ -273,5 +273,16 @@ describe("auditSeo on a challenge page", () => {
     const report = await auditSeo("https://manhajx.online");
     expect(report.ok).toBe(false);
     expect(report.error).toBe("behind bot protection");
+  });
+});
+
+describe("custom checks on a challenge page", () => {
+  it("does not call a phrase missing when the page never arrived", async () => {
+    stubFetch({
+      "https://manhajx.online": () =>
+        new Response(challengePage, { status: 403, headers: { "content-type": "text/html" } }),
+    });
+    const result = await runCustomCheck("contains", "https://manhajx.online", "الكورسات");
+    expect(result).toMatchObject({ ok: true, note: "behind bot protection" });
   });
 });
