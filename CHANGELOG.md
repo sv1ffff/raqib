@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.1 — 2026-12-31
+
+### Fixed
+
+- **A bot wall is not a broken link.** Cloudflare answers a robot with a challenge page instead of the site — 403 for a managed challenge, 503 under attack, 429 when a rate rule trips — and the crawler read every one of those as a page that does not exist. The check now recognises the interstitial by its `cf-mitigated` header and by the page's own words, at any status, and records the link as `blocked` instead of `broken`. A site that walls the crawler is left for the next crawl rather than reported as having no links at all.
+- **One bad answer is not an outage.** An uptime check that fails is asked once more before it counts, a link has to fail twice before it is called broken, and a response has to be slow twice in a row before it rings.
+- **No score for a page nobody can see.** The SEO and security audits refuse to score a challenge page; a walled site used to read as a site with no title, no headers and no security at all.
+- A challenge page is never used as the baseline for change detection, so a site that flips between walled and readable no longer reports its own title changing.
+- The broken-links card says how many links sit behind bot protection instead of showing an empty list.
+
 ## 1.1.0 — 2026-12-30
 
 ### Added

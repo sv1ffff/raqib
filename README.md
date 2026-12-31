@@ -36,7 +36,9 @@ scan daily, custom checks and change detection on every uptime check.
 | Uptime & latency | HTTP status, response time, redirects, bot-walled responses | every 5 minutes |
 | Certificate | Real certificate expiry for the host, read from public certificate transparency logs | every 12 hours |
 | SEO | Title, meta description, canonical, `noindex`, H1s, image alt text, thin content, `robots.txt`, sitemap | every 6 hours |
-| Broken links | Crawls the homepage, follows internal links, reports 4xx/5xx and timeouts | daily |
+| Broken links | Crawls the homepage, follows internal links, reports 4xx/5xx and timeouts — a bot-protection challenge is recorded as blocked, never as broken | daily |
+
+A failed answer is asked once more before it counts, and a link has to fail twice before it is called broken: a dropped connection, a slow origin or a challenge page is not a site that is down.
 
 Every failed check opens an **incident**; the incident closes itself when the site recovers. You get one alert when it opens and one when it closes, never a stream of repeats.
 

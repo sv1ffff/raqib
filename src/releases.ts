@@ -36,6 +36,16 @@ export const RELEASES: Release[] = [
       "Change detection: when the server, the DNS, the headers or the page change, the alert names the old value and the new one.",
     ],
   },
+  {
+    version: "1.1.1",
+    date: "2026-12-31",
+    title: "No more false alarms",
+    items: [
+      "A Cloudflare challenge is no longer read as a broken link: the crawl recognises the wall and records the link as blocked.",
+      "One failed answer no longer counts as an outage, a broken link or a slow site. The check asks again before it rings.",
+      "The SEO and security audits skip a site that answers robots with a challenge, instead of scoring the challenge page.",
+    ],
+  },
 ];
 
 export const CURRENT_RELEASE = RELEASES[RELEASES.length - 1];
