@@ -36,6 +36,8 @@ export const SCHEMA_STATEMENTS = [
     last_status_code INTEGER,
     last_latency_ms INTEGER,
     last_error TEXT,
+    bypass_name TEXT,
+    bypass_value TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   )`,
@@ -64,6 +66,7 @@ export const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_incidents_site ON incidents (site_id, started_at)`,
   `CREATE TABLE IF NOT EXISTS alerts (
     id TEXT PRIMARY KEY,
+    user_id TEXT,
     site_id TEXT,
     incident_id TEXT,
     channel TEXT NOT NULL,
@@ -83,7 +86,11 @@ export const SCHEMA_STATEMENTS = [
     cooldown_minutes INTEGER NOT NULL DEFAULT 30,
     notify_resolved INTEGER NOT NULL DEFAULT 1,
     quiet_from INTEGER,
-    quiet_to INTEGER
+    quiet_to INTEGER,
+    email_alerts INTEGER NOT NULL DEFAULT 0,
+    alert_email TEXT,
+    webhook_url TEXT,
+    webhook_enabled INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE TABLE IF NOT EXISTS seo_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -140,6 +147,7 @@ export const SCHEMA_STATEMENTS = [
     ok INTEGER NOT NULL DEFAULT 0,
     sum_latency INTEGER NOT NULL DEFAULT 0,
     max_latency INTEGER NOT NULL DEFAULT 0,
+    hist TEXT,
     PRIMARY KEY (site_id, hour)
   )`,
   `CREATE TABLE IF NOT EXISTS rollup_daily (
@@ -149,6 +157,7 @@ export const SCHEMA_STATEMENTS = [
     ok INTEGER NOT NULL DEFAULT 0,
     sum_latency INTEGER NOT NULL DEFAULT 0,
     max_latency INTEGER NOT NULL DEFAULT 0,
+    hist TEXT,
     PRIMARY KEY (site_id, day)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_rollup_hour ON rollup_hourly (hour)`,

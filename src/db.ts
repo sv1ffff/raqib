@@ -49,7 +49,16 @@ export class RaqibDB implements DurableObject {
       ["incidents", "ref TEXT"],
       ["sites", "paused_until INTEGER"],
       ["sites", "next_security_at INTEGER"],
-      ["users", "seen_version TEXT"]
+      ["users", "seen_version TEXT"],
+      ["sites", "bypass_name TEXT"],
+      ["sites", "bypass_value TEXT"],
+      ["settings", "email_alerts INTEGER NOT NULL DEFAULT 0"],
+      ["settings", "alert_email TEXT"],
+      ["settings", "webhook_url TEXT"],
+      ["settings", "webhook_enabled INTEGER NOT NULL DEFAULT 0"],
+      ["rollup_hourly", "hist TEXT"],
+      ["rollup_daily", "hist TEXT"],
+      ["alerts", "user_id TEXT"]
     ];
     for (const [table, column] of columns) {
       try {

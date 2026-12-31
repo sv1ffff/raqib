@@ -260,7 +260,7 @@ describe("crawlLinks", () => {
       "https://manhajx.online": () =>
         new Response(challengePage, { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge" } }),
     });
-    expect(await crawlLinks("https://manhajx.online")).toEqual({ links: [], wall: true });
+    expect(await crawlLinks("https://manhajx.online")).toEqual({ links: [], wall: true, pages: 0, sitemap: 0 });
   });
 });
 

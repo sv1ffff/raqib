@@ -46,6 +46,18 @@ export const RELEASES: Release[] = [
       "The SEO and security audits skip a site that answers robots with a challenge, instead of scoring the challenge page.",
     ],
   },
+  {
+    version: "1.2.0",
+    date: "2026-12-31",
+    title: "A second opinion, the slow tail, and a way past a bot wall",
+    items: [
+      "A failed check is now confirmed from three other countries before it counts, so \"down\" means down and not \"down from Cloudflare\". The alert says where it was answered.",
+      "Every hour and day keeps a latency histogram, so the chart shows p95 next to the average: the slow tail that an average hides.",
+      "A per-site bypass header that a site's own WAF rule can skip, with a test that asks the site twice, with and without the header.",
+      "Alerts can also go by email and to a JSON webhook, so Telegram being down is no longer silence.",
+      "The crawl starts from the sitemap, follows internal links two levels deep and checks up to 150 links instead of 60 on the home page.",
+    ],
+  },
 ];
 
 export const CURRENT_RELEASE = RELEASES[RELEASES.length - 1];

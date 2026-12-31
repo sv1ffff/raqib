@@ -216,16 +216,17 @@ export function statusPill(status) {
 /* A real line chart: the shape of the last thirty days, with the axis of time
    under it. The sparkline answers "what happened in the last day"; this one
    answers "is it getting worse". */
-export function lineChart(points, { width = 720, height = 190 } = {}) {
+export function lineChart(points, { width = 720, height = 190, tail = true } = {}) {
   const data = (points ?? []).filter((point) => Number.isFinite(point.v));
   if (data.length < 2) {
     return `<div class="chart-empty">Collecting history — the chart fills in as checks run.</div>`;
   }
+  const tailData = tail ? data.filter((point) => Number.isFinite(point.p)) : [];
   const padLeft = 34;
   const padRight = 10;
   const padTop = 12;
   const padBottom = 26;
-  const values = data.map((point) => point.v);
+  const values = data.map((point) => point.v).concat(tailData.map((point) => point.p));
   const max = Math.max(...values);
   const min = Math.min(...values);
   const span = Math.max(1, max - min);
@@ -233,7 +234,9 @@ export function lineChart(points, { width = 720, height = 190 } = {}) {
   const plotH = height - padTop - padBottom;
   const x = (index) => padLeft + (index / (data.length - 1)) * plotW;
   const y = (value) => padTop + (1 - (value - min) / span) * plotH;
-  const line = data.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)} ${y(point.v).toFixed(1)}`).join(" ");
+  const path = (list, key) =>
+    list.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)} ${y(point[key]).toFixed(1)}`).join(" ");
+  const line = path(data, "v");
   const area = `${line} L${x(data.length - 1).toFixed(1)} ${padTop + plotH} L${padLeft} ${padTop + plotH} Z`;
   const ticks = [max, Math.round((max + min) / 2), min];
   const label = (ts) => {
@@ -241,7 +244,8 @@ export function lineChart(points, { width = 720, height = 190 } = {}) {
     return `${String(date.getDate()).padStart(2, "0")}/${String(date.getMonth() + 1).padStart(2, "0")}`;
   };
   const stops = [0, Math.floor((data.length - 1) / 2), data.length - 1];
-  return `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Response time over the last thirty days">
+  const tailLine = tailData.length ? path(tailData, "p") : "";
+  return `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Response time over time: average and p95">
   <defs><linearGradient id="chartfill" x1="0" y1="0" x2="0" y2="1">
     <stop offset="0%" stop-color="#c6f24e" stop-opacity="0.28"/>
     <stop offset="100%" stop-color="#c6f24e" stop-opacity="0"/>
@@ -254,6 +258,7 @@ export function lineChart(points, { width = 720, height = 190 } = {}) {
     )
     .join("")}
   <path d="${area}" fill="url(#chartfill)"/>
+  ${tailLine ? `<path d="${tailLine}" fill="none" stroke="#ff9f45" stroke-width="1.6" stroke-dasharray="4 3" stroke-linejoin="round" opacity="0.85"/>` : ""}
   <path d="${line}" fill="none" stroke="#c6f24e" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
   ${stops
     .map(
@@ -261,7 +266,11 @@ export function lineChart(points, { width = 720, height = 190 } = {}) {
         `<text x="${x(index).toFixed(1)}" y="${height - 8}" text-anchor="${index === 0 ? "start" : index === data.length - 1 ? "end" : "middle"}" class="chart-tick">${label(data[index].t)}</text>`,
     )
     .join("")}
-</svg>`;
+</svg>
+<div class="chart-key">
+  <span><i class="key-line key-avg"></i>average</span>
+  ${tailData.length ? `<span><i class="key-line key-p95"></i>p95 — the slow tail</span>` : ""}
+</div>`;
 }
 
 /* Thirty days as thirty marks: one glance at the days that were not perfect. */

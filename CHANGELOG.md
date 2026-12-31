@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.2.0 — 2026-12-31
+
+### Added
+
+- **A second and third opinion.** A failed uptime check is asked again, and if it fails twice the same address is checked from three other countries through check-host.net. A majority of those answers decides, so a routing problem between Cloudflare and one origin no longer reads as the site being down. The check record keeps every location and its answer, the site page says how many confirmed it, and a real outage now says "down from all 3 other locations" instead of asking you to take one network's word for it.
+- **p95, per hour and per day.** The rollups carry a latency histogram next to the sum, so the chart draws the slow tail beside the average, and the site page and the overview show p95 for 24 hours and 7 days. Buckets are 50 ms wide where response times live and widen as they get slower, and a reported p95 is always the top of the bucket it fell in, so the number is never optimistic.
+- **A per-site bypass header.** A site that challenges robots can now be read: one button generates `x-raqib-bypass: <token>`, every check for that site carries it, and the page prints the exact Cloudflare custom rule that skips the managed challenge for it. **Test bypass** asks the site twice, with the header and without, and says whether the rule is matching or the site never challenged raqib in the first place.
+- **Email and webhook alerts.** Settings takes an email address and a webhook URL; an alert goes to every channel that is on, and the feed records which channels were tried and what failed. Telegram being down or muted no longer means a silent monitor.
+- **A deeper crawl.** The crawler starts from the sitemap (including a sitemap index and the `Sitemap:` lines in `robots.txt`) as well as the home page, follows internal links two levels deep and checks up to 150 links instead of reading the home page once. A single-page app is now crawled through its sitemap rather than reported as having no links.
+
+### Changed
+
+- Links are written to the database in one batch per crawl instead of one round trip each.
+- The alert feed shows alerts that belong to no site (the test alert) instead of dropping them, and every alert row records the account it belongs to.
+
+### Notes
+
+- The second opinion costs nothing and runs only on a failure: a healthy site is never sent anywhere else, and the free service is never asked more than a handful of times an hour.
+- Raw checks are still kept for seven days; the histograms give the thirty day chart its tail without keeping a month of samples.
+
 ## 1.1.1 — 2026-12-31
 
 ### Fixed

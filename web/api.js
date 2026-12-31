@@ -57,6 +57,7 @@ export const api = {
   updateSite: (id, body) => req(`/api/sites/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteSite: (id) => req(`/api/sites/${id}`, { method: "DELETE" }),
   checkSite: (id, kind) => req(`/api/sites/${id}/check?kind=${kind}`, { method: "POST" }),
+  siteBypass: (id, action) => req(`/api/sites/${id}/bypass`, { method: "POST", body: JSON.stringify({ action }) }),
   customChecks: (id) => req(`/api/sites/${id}/checks`),
   addCustomCheck: (id, body) => req(`/api/sites/${id}/checks`, { method: "POST", body: JSON.stringify(body) }),
   runCustomCheck: (id, checkId) => req(`/api/sites/${id}/checks/${checkId}/run`, { method: "POST" }),

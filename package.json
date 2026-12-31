@@ -1,8 +1,8 @@
 {
   "name": "raqib",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": false,
-  "description": "One place that watches every site you run: uptime, response time, certificates, SEO and broken links, with Telegram alerts.",
+  "description": "One place that watches every site you run: uptime, response time, certificates, SEO and broken links, with Telegram, email and webhook alerts.",
   "license": "MIT",
   "author": "Saif Fikry",
   "scripts": {

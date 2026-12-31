@@ -14,7 +14,7 @@ import {
 } from "./auth";
 import { deliverAlert, getSettings, randomId, sendTelegram } from "./alerts";
 import { CURRENT_RELEASE, releaseForMember } from "./releases";
-import { checkHttp, hostOf } from "./checks";
+import { auditSeo, checkHttp, hostOf } from "./checks";
 import {
   FREE_SITE_LIMIT,
   UPGRADE_URL,
@@ -26,7 +26,9 @@ import {
   sendCode,
   verifyTurnstile,
 } from "./signup";
-import { runScheduler } from "./scheduler";
+import { bypassHeaders, runScheduler } from "./scheduler";
+import { mergeHistograms, p95, p95Of, medianOf } from "./latency";
+import { confirmFromVantages, majorityUp, vantageLine } from "./vantage";
 import type { CustomCheck, Env, Maintenance, Site } from "./types";
 
 const DAY = 86_400_000;
@@ -489,6 +491,53 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       return json({ site, firstCheck: result }, { status: 201 });
     }
 
+    const bypassMatch = /^\/api\/sites\/([^/]+)\/bypass$/.exec(path);
+    if (bypassMatch && method === "POST") {
+      const site = await first<Site>(env, "SELECT * FROM sites WHERE id = ? AND user_id = ?", [bypassMatch[1], user.id]);
+      if (!site) return bad("site not found", 404);
+      const body = (await request.json().catch(() => ({}))) as { action?: string };
+      const action = body.action ?? "generate";
+
+      if (action === "clear") {
+        await run(env, "UPDATE sites SET bypass_name = NULL, bypass_value = NULL WHERE id = ?", [site.id]);
+        return json({ ok: true, bypass: null });
+      }
+
+      if (action === "test") {
+        const header = bypassHeaders(site);
+        if (!header) return bad("no bypass header is set for this site");
+        // Ask twice: once with the header and once without. The only honest
+        // answer to "does the bypass work" is the difference between them.
+        const [withHeader, withoutHeader, seo] = await Promise.all([
+          checkHttp(site.url, header),
+          checkHttp(site.url, null),
+          auditSeo(site.url, header),
+        ]);
+        const readable = !withHeader.wall && seo.ok;
+        const message = withHeader.wall
+          ? "the site still answers with a challenge even with the header — the WAF rule is not matching it yet"
+          : !withoutHeader.wall && readable
+            ? "the site does not challenge raqib either way, so there is nothing to bypass here (the header is harmless)"
+            : readable
+              ? "the header works: without it the site challenges raqib, with it the page was read"
+              : `the header got past the challenge, but the SEO audit still could not read the page (${seo.error ?? "unknown"})`;
+        return json({
+          ok: true,
+          header: { name: site.bypass_name, value: site.bypass_value },
+          walled: withHeader.wall,
+          walledWithout: withoutHeader.wall,
+          status: withHeader.status,
+          seo: seo.ok ? { score: seo.score, title: seo.title } : { error: seo.error },
+          message,
+        });
+      }
+
+      const name = (site.bypass_name ?? "x-raqib-bypass").trim().toLowerCase().replace(/[^a-z0-9-]/g, "-");
+      const value = randomId("").slice(0, 24);
+      await run(env, "UPDATE sites SET bypass_name = ?, bypass_value = ? WHERE id = ?", [name, value, site.id]);
+      return json({ ok: true, bypass: { name, value } });
+    }
+
     const siteMatch = /^\/api\/sites\/([^/]+)(?:\/(check))?$/.exec(path);
     if (siteMatch) {
       const siteId = siteMatch[1];
@@ -505,18 +554,26 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
           enabled: boolean;
           interval_minutes: number;
           ssl_warn_days: number;
+          bypass_name: string | null;
+          bypass_value: string | null;
         }>;
         const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : site.name;
         const enabled = typeof body.enabled === "boolean" ? (body.enabled ? 1 : 0) : site.enabled;
         const interval = clamp(Number(body.interval_minutes ?? site.interval_minutes), 1, 1440);
         const sslWarn = clamp(Number(body.ssl_warn_days ?? site.ssl_warn_days), 1, 90);
-        await run(env, "UPDATE sites SET name = ?, enabled = ?, interval_minutes = ?, ssl_warn_days = ? WHERE id = ?", [
-          name,
-          enabled,
-          interval,
-          sslWarn,
-          siteId,
-        ]);
+        const bypassName =
+          typeof body.bypass_name === "string" && body.bypass_name.trim()
+            ? body.bypass_name.trim().toLowerCase().replace(/[^a-z0-9-]/g, "-")
+            : site.bypass_name ?? null;
+        const bypassValue =
+          typeof body.bypass_value === "string" && body.bypass_value.trim()
+            ? body.bypass_value.trim()
+            : site.bypass_value ?? null;
+        await run(
+          env,
+          "UPDATE sites SET name = ?, enabled = ?, interval_minutes = ?, ssl_warn_days = ?, bypass_name = ?, bypass_value = ? WHERE id = ?",
+          [name, enabled, interval, sslWarn, bypassName, bypassValue, siteId],
+        );
         const updated = await first<Site>(env, "SELECT * FROM sites WHERE id = ?", [siteId]);
         return json({ site: updated });
       }
@@ -687,8 +744,8 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
       const limit = clamp(Number(url.searchParams.get("limit") ?? 50), 1, 200);
       const alerts = await all(
         env,
-        "SELECT a.*, s.name AS site_name FROM alerts a JOIN sites s ON s.id = a.site_id WHERE s.user_id = ? ORDER BY a.ts DESC LIMIT ?",
-        [user.id, limit],
+        "SELECT a.*, s.name AS site_name FROM alerts a LEFT JOIN sites s ON s.id = a.site_id WHERE a.user_id = ? OR s.user_id = ? ORDER BY a.ts DESC LIMIT ?",
+        [user.id, user.id, limit],
       );
       return json({ alerts });
     }
@@ -743,10 +800,42 @@ export async function handleApi(request: Request, env: Env, ctx: ExecutionContex
             ? 1
             : 0
           : current?.notify_resolved ?? 1;
+      const emailAlerts =
+        typeof body.email_alerts === "boolean"
+          ? body.email_alerts
+            ? 1
+            : 0
+          : current?.email_alerts ?? 0;
+      const alertEmail =
+        body.alert_email === null
+          ? null
+          : typeof body.alert_email === "string" && body.alert_email.trim()
+            ? body.alert_email.trim().toLowerCase()
+            : current?.alert_email ?? user.email;
+      const webhookEnabled =
+        typeof body.webhook_enabled === "boolean"
+          ? body.webhook_enabled
+            ? 1
+            : 0
+          : current?.webhook_enabled ?? 0;
+      const webhookUrl =
+        body.webhook_url === null
+          ? null
+          : typeof body.webhook_url === "string" && body.webhook_url.trim()
+            ? body.webhook_url.trim()
+            : current?.webhook_url ?? null;
+      if (webhookEnabled && !/^https?:\/\//i.test(webhookUrl ?? "")) {
+        return bad("the webhook address has to start with http:// or https://");
+      }
       await run(
         env,
-        "INSERT INTO settings (user_id, telegram_token, telegram_chat_id, telegram_enabled, cooldown_minutes, notify_resolved) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET telegram_token = excluded.telegram_token, telegram_chat_id = excluded.telegram_chat_id, telegram_enabled = excluded.telegram_enabled, cooldown_minutes = excluded.cooldown_minutes, notify_resolved = excluded.notify_resolved",
-        [user.id, token, chatId, enabled, cooldown, notifyResolved],
+        `INSERT INTO settings (user_id, telegram_token, telegram_chat_id, telegram_enabled, cooldown_minutes, notify_resolved, email_alerts, alert_email, webhook_url, webhook_enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET telegram_token = excluded.telegram_token, telegram_chat_id = excluded.telegram_chat_id,
+           telegram_enabled = excluded.telegram_enabled, cooldown_minutes = excluded.cooldown_minutes,
+           notify_resolved = excluded.notify_resolved, email_alerts = excluded.email_alerts,
+           alert_email = excluded.alert_email, webhook_url = excluded.webhook_url, webhook_enabled = excluded.webhook_enabled`,
+        [user.id, token, chatId, enabled, cooldown, notifyResolved, emailAlerts, alertEmail, webhookUrl, webhookEnabled],
       );
       return json({ ok: true });
     }
@@ -900,8 +989,8 @@ async function overview(env: Env, userId: string) {
       { site_id: string; not_after: number | null; ok: number }[],
       { id: string; ts: number; title: string; text: string; ok: number; channel: string; site_id: string }[],
       { site_id: string; total: number; ok: number; sum_latency: number }[],
-      { bucket: number; sum_latency: number; total: number }[],
-      { site_id: string; day: number; total: number; ok: number }[],
+      { site_id: string; hour: number; total: number; ok: number; hist: string | null }[],
+      { site_id: string; day: number; total: number; ok: number; sum_latency: number; hist: string | null }[],
     ]
   >(env, [
     { sql: "SELECT * FROM sites WHERE user_id = ? ORDER BY sort_order, created_at", params: [userId] },
@@ -930,19 +1019,19 @@ async function overview(env: Env, userId: string) {
       params: [userId],
     },
     {
-      sql: "SELECT a.id, a.ts, a.title, a.text, a.ok, a.channel, a.site_id FROM alerts a JOIN sites s ON s.id = a.site_id WHERE s.user_id = ? ORDER BY a.ts DESC LIMIT 8",
-      params: [userId],
+      sql: "SELECT a.id, a.ts, a.title, a.text, a.ok, a.channel, a.site_id FROM alerts a LEFT JOIN sites s ON s.id = a.site_id WHERE a.user_id = ? OR s.user_id = ? ORDER BY a.ts DESC LIMIT 8",
+      params: [userId, userId],
     },
     {
       sql: `SELECT site_id, SUM(total) AS total, SUM(ok) AS ok, SUM(sum_latency) AS sum_latency FROM rollup_hourly WHERE hour >= ? AND site_id IN ${mine} GROUP BY site_id`,
       params: [hourFrom, userId],
     },
     {
-      sql: `SELECT CAST(hour / 6 AS INTEGER) AS bucket, SUM(sum_latency) AS sum_latency, SUM(total) AS total FROM rollup_hourly WHERE hour >= ? AND site_id IN ${mine} GROUP BY bucket ORDER BY bucket`,
-      params: [hourFrom, userId],
+      sql: `SELECT site_id, hour, total, ok, hist FROM rollup_hourly WHERE hour >= ? AND site_id IN ${mine} ORDER BY hour`,
+      params: [Math.floor(since24 / 3_600_000), userId],
     },
     {
-      sql: `SELECT site_id, day, SUM(total) AS total, SUM(ok) AS ok FROM rollup_daily WHERE day >= ? AND site_id IN ${mine} GROUP BY site_id, day ORDER BY day`,
+      sql: `SELECT site_id, day, SUM(total) AS total, SUM(ok) AS ok, SUM(sum_latency) AS sum_latency, hist FROM rollup_daily WHERE day >= ? AND site_id IN ${mine} GROUP BY site_id, day ORDER BY day`,
       params: [dayFrom, userId],
     },
   ]);
@@ -952,6 +1041,15 @@ async function overview(env: Env, userId: string) {
     (acc, row) => ({ total: acc.total + (row.total ?? 0), ok: acc.ok + (row.ok ?? 0) }),
     { total: 0, ok: 0 },
   );
+
+  // The tail, per site and for everything: an average says a site is fine while
+  // one visitor in twenty waits four seconds.
+  const p95For = (siteId: string) =>
+    p95Of(mergeHistograms(...series.filter((row) => row.site_id === siteId).map((row) => row.hist)));
+  const medianFor = (siteId: string) =>
+    medianOf(mergeHistograms(...series.filter((row) => row.site_id === siteId).map((row) => row.hist)));
+  const p95All = p95Of(mergeHistograms(...series.map((row) => row.hist)));
+  const medianAll = medianOf(mergeHistograms(...series.map((row) => row.hist)));
 
   const siteList = sites.map((site) => {
     const ssl = sslRows.find((row) => row.site_id === site.id);
@@ -974,6 +1072,8 @@ async function overview(env: Env, userId: string) {
       ssl_days: ssl?.not_after ? Math.floor((ssl.not_after - now) / DAY) : null,
       uptime30: m?.total ? Math.round(((m.ok ?? 0) / m.total) * 1000) / 10 : null,
       latency30: m?.total ? Math.round((m.sum_latency ?? 0) / m.total) : null,
+      p95: p95For(site.id),
+      median: medianFor(site.id),
       days,
     };
   });
@@ -1000,16 +1100,30 @@ async function overview(env: Env, userId: string) {
       uptime: totalChecks ? Math.round((okChecks / totalChecks) * 1000) / 10 : null,
       uptime30: monthTotals.total ? Math.round((monthTotals.ok / monthTotals.total) * 1000) / 10 : null,
       latency: uptimeRow?.latency ? Math.round(uptimeRow.latency) : null,
+      p95: p95All,
+      median: medianAll,
       openIncidents: incidents.filter((i) => !i.resolved_at).length,
       alerts: alerts.length,
       checks: totalChecks,
       checks30: monthTotals.total,
     },
     sparkline: hourly.map((row) => ({ t: row.bucket * 3_600_000, v: Math.round(row.avg) })),
-    series30: series.map((row) => ({
-      t: row.bucket * 6 * 3_600_000,
-      v: row.total ? Math.round(row.sum_latency / row.total) : 0,
-    })),
+    series30: [...daily
+      .reduce((byDay, row) => {
+        const entry = byDay.get(row.day) ?? { total: 0, sum: 0, hist: [] as (string | null)[] };
+        entry.total += row.total ?? 0;
+        entry.sum += row.sum_latency ?? 0;
+        entry.hist.push(row.hist);
+        byDay.set(row.day, entry);
+        return byDay;
+      }, new Map<number, { total: number; sum: number; hist: (string | null)[] }>())
+      .entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([day, entry]) => ({
+        t: day * 86_400_000,
+        v: entry.total ? Math.round(entry.sum / entry.total) : 0,
+        p: p95Of(mergeHistograms(...entry.hist)),
+      })),
     sites: siteList,
     dots,
     bars: bars
@@ -1071,10 +1185,10 @@ async function siteDetail(env: Env, site: Site) {
     [site.id],
   );
 
-  const latency = await all<{ bucket: number; avg: number }>(
+  const latency = await all<{ hour: number; total: number; sum_latency: number; hist: string | null }>(
     env,
-    "SELECT CAST(ts / 3600000 AS INTEGER) AS bucket, AVG(latency_ms) AS avg FROM checks WHERE site_id = ? AND kind = 'http' AND ts >= ? GROUP BY bucket ORDER BY bucket",
-    [site.id, now - DAY],
+    "SELECT hour, total, sum_latency, hist FROM rollup_hourly WHERE site_id = ? AND hour >= ? ORDER BY hour",
+    [site.id, Math.floor((now - DAY) / 3_600_000)],
   );
 
   const hourFrom = Math.floor((now - 30 * DAY) / 3_600_000);
@@ -1094,11 +1208,10 @@ async function siteDetail(env: Env, site: Site) {
     [site.id],
   );
 
-  const [uptimeRows, series, daily, customChecks, windows] = await select<
+  const [uptimeRows, daily, customChecks, windows] = await select<
     [
       { window: string; total: number; ok: number; sum_latency: number }[],
-      { bucket: number; sum_latency: number; total: number }[],
-      { day: number; total: number; ok: number }[],
+      { day: number; total: number; ok: number; sum_latency: number; hist: string | null }[],
       CustomCheck[],
       Maintenance[],
     ]
@@ -1115,11 +1228,7 @@ async function siteDetail(env: Env, site: Site) {
       ],
     },
     {
-      sql: "SELECT CAST(hour / 6 AS INTEGER) AS bucket, SUM(sum_latency) AS sum_latency, SUM(total) AS total FROM rollup_hourly WHERE site_id = ? AND hour >= ? GROUP BY bucket ORDER BY bucket",
-      params: [site.id, hourFrom],
-    },
-    {
-      sql: "SELECT day, SUM(total) AS total, SUM(ok) AS ok FROM rollup_daily WHERE site_id = ? AND day >= ? GROUP BY day ORDER BY day",
+      sql: "SELECT day, SUM(total) AS total, SUM(ok) AS ok, SUM(sum_latency) AS sum_latency, hist FROM rollup_daily WHERE site_id = ? AND day >= ? GROUP BY day ORDER BY day",
       params: [site.id, dayFrom],
     },
     { sql: "SELECT * FROM custom_checks WHERE site_id = ? ORDER BY created_at", params: [site.id] },
@@ -1129,12 +1238,21 @@ async function siteDetail(env: Env, site: Site) {
     },
   ]);
 
+  const weekAgo = Math.floor((now - 7 * DAY) / 86_400_000);
+  const histOf = (rows: { hist: string | null }[]) => mergeHistograms(...rows.map((row) => row.hist));
+  const tail24 = histOf(latency);
+  const tail7 = histOf(daily.filter((row) => row.day >= weekAgo));
+  const tail30 = histOf(daily);
+
   const windowOf = (key: string) => {
     const row = uptimeRows.find((r) => r.window === key);
     if (!row?.total) return null;
+    const hist = key === "d1" ? tail24 : key === "d7" ? tail7 : tail30;
     return {
       uptime: Math.round(((row.ok ?? 0) / row.total) * 1000) / 10,
       latency: Math.round((row.sum_latency ?? 0) / row.total),
+      p95: p95Of(hist),
+      median: medianOf(hist),
       checks: row.total,
     };
   };
@@ -1173,11 +1291,27 @@ async function siteDetail(env: Env, site: Site) {
     },
     incidents,
     checks,
-    latency: latency.map((row) => ({ t: row.bucket * 3_600_000, v: Math.round(row.avg) })),
-    series30: series.map((row) => ({
-      t: row.bucket * 6 * 3_600_000,
-      v: row.total ? Math.round(row.sum_latency / row.total) : 0,
+    latency: latency.map((row) => ({
+      t: row.hour * 3_600_000,
+      v: row.total ? Math.round((row.sum_latency ?? 0) / row.total) : 0,
+      p: p95(row.hist),
     })),
+    series30: [...daily
+      .reduce((byDay, row) => {
+        const entry = byDay.get(row.day) ?? { total: 0, sum: 0, hist: [] as (string | null)[] };
+        entry.total += row.total ?? 0;
+        entry.sum += row.sum_latency ?? 0;
+        entry.hist.push(row.hist);
+        byDay.set(row.day, entry);
+        return byDay;
+      }, new Map<number, { total: number; sum: number; hist: (string | null)[] }>())
+      .entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([day, entry]) => ({
+        t: day * 86_400_000,
+        v: entry.total ? Math.round(entry.sum / entry.total) : 0,
+        p: p95Of(mergeHistograms(...entry.hist)),
+      })),
     days: daily.map((row) => ({ day: row.day, uptime: row.total ? Math.round((row.ok / row.total) * 1000) / 10 : null })),
     uptime: {
       d1: windowOf("d1"),

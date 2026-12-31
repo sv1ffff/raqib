@@ -51,8 +51,8 @@ export function overviewPage(data) {
           <span class="metric-label"><i class="tri tri-up"></i>30 days, all sites</span>
         </div>
         <div class="metric">
-          <span class="metric-value accent-orange">${stats.latency === null ? "—" : ms(stats.latency)}</span>
-          <span class="metric-label"><i class="tri tri-down"></i>Avg response 24h</span>
+          <span class="metric-value accent-orange">${stats.p95 === null || stats.p95 === undefined ? "—" : ms(stats.p95)}</span>
+          <span class="metric-label"><i class="tri tri-down"></i>p95 24h · avg ${stats.latency === null || stats.latency === undefined ? "—" : ms(stats.latency)}</span>
         </div>
       </div>
       ${lineChart(series30, { height: 200 })}
@@ -109,6 +109,7 @@ export function overviewPage(data) {
             </span>
             ${site.enabled ? statusPill(site.status) : `<span class="pill pill-paused"><i></i>Paused</span>`}
             <span class="site-meta">${ms(site.latency)}</span>
+            <span class="site-meta muted">p95 ${site.p95 === null || site.p95 === undefined ? "—" : ms(site.p95)}</span>
             <span class="site-meta">${site.uptime30 === null ? "—" : pct(site.uptime30)}<span class="muted"> 30d</span></span>
             <span class="site-meta">${site.ssl_days === null ? "SSL —" : `SSL ${site.ssl_days}d`}</span>
             <span class="site-meta muted">${timeAgo(site.last_http_at)}</span>
@@ -194,6 +195,13 @@ export function sitePage(data) {
   const seoCurrent = seo?.current;
   const seoDelta = seoCurrent && seo.previous ? seoCurrent.score - seo.previous.score : null;
   const broken = links.broken ?? [];
+  // Where else the last check was confirmed, when this network did not see the site.
+  const vantage = latest?.vantage ?? null;
+  const vantageNote = vantage && vantage.answered
+    ? `<p class="vantage-line">Last check confirmed from <b>${vantage.up} of ${vantage.answered}</b> other locations${
+        vantage.link ? ` · <a href="${esc(vantage.link)}" target="_blank" rel="noreferrer">see the report</a>` : ""
+      }</p>`
+    : "";
   const checksRows = checks
     .slice(0, 24)
     .map(
@@ -238,9 +246,12 @@ export function sitePage(data) {
       <div class="stat-strip">
         <span><b>24h</b> ${uptimeOf(uptime.d1)}</span>
         <span><b>7d</b> ${uptimeOf(uptime.d7)}</span>
+        <span><b>p95 24h</b> ${uptime.d1?.p95 === null || uptime.d1?.p95 === undefined ? "—" : ms(uptime.d1.p95)}</span>
+        <span><b>p95 7d</b> ${uptime.d7?.p95 === null || uptime.d7?.p95 === undefined ? "—" : ms(uptime.d7.p95)}</span>
         <span><b>checks 30d</b> ${uptime.d30?.checks ?? 0}</span>
         <span><b>HTTP</b> ${site.last_status_code ?? "—"}</span>
       </div>
+      ${vantageNote}
       ${lineChart(series30, { height: 180 })}
       ${uptimeStrip(days)}
     </section>
@@ -465,6 +476,29 @@ export function sitePage(data) {
     </section>
 
     <section class="card card-sites">
+      ${cardHead("Bot wall bypass", `<span class="ghost-btn">${site.bypass_name ? "on" : "not set"}</span>`)}
+      <p class="hint">
+        Some sites answer robots with a challenge page, so the SEO audit and the link crawl cannot read them.
+        Set a header here, then add one rule on the site's own WAF to skip the challenge when that header is present.
+        Every check raqib makes for this site carries it.
+      </p>
+      ${
+        site.bypass_name && site.bypass_value
+          ? `<div class="badge-box">
+        <code class="bypass-code">${esc(site.bypass_name)}: ${esc(site.bypass_value)}</code>
+        <button class="chip chip-action" id="copy-bypass">Copy</button>
+      </div>
+      <p class="muted badge-note">Cloudflare: Security → WAF → Custom rules → new rule, <code>http.request.headers["${esc(site.bypass_name)}"] eq "${esc(site.bypass_value)}"</code>, action <b>Skip</b>, skip <b>Managed Challenge</b> and <b>Browser Integrity Check</b>.</p>`
+          : `<div class="empty">No bypass header yet. Generate one and the site stops being half blind.</div>`
+      }
+      <div class="row-actions">
+        <button class="chip chip-action" id="generate-bypass">${site.bypass_name ? "Rotate header" : "Generate header"}</button>
+        <button class="chip" id="test-bypass" ${site.bypass_name ? "" : "disabled"}>Test bypass</button>
+        <span class="status-line" id="bypass-status"></span>
+      </div>
+    </section>
+
+    <section class="card card-sites">
       ${cardHead("Badge", `<span class="ghost-btn">embed anywhere</span>`)}
       <div class="badge-box">
         <img src="${esc(badge?.path ?? "")}" alt="raqib badge for ${esc(site.name)}" height="20" />
@@ -552,6 +586,40 @@ export function settingsPage(settings, user) {
       <div class="row-actions">
         <button class="chip chip-action" id="save-rules">Save</button>
         <span class="status-line" id="rules-status"></span>
+      </div>
+    </section>
+
+    <section class="card card-half">
+      ${cardHead("Email alerts")}
+      <p class="hint">A second channel, so a Telegram outage is not a silent monitor. Sent from the same address the sign-in codes come from.</p>
+      <label class="toggle">
+        <input id="email-alerts" type="checkbox" ${settings?.email_alerts ? "checked" : ""} />
+        <span>Send alerts by email</span>
+      </label>
+      <label class="field">
+        <span>Send to</span>
+        <input id="alert-email" type="email" value="${esc(settings?.alert_email ?? user?.email ?? "")}" placeholder="you@example.com" />
+      </label>
+      <div class="row-actions">
+        <button class="chip chip-action" id="save-email">Save</button>
+        <span class="status-line" id="email-status"></span>
+      </div>
+    </section>
+
+    <section class="card card-half">
+      ${cardHead("Webhook")}
+      <p class="hint">Every alert is also a JSON POST to an address you choose, so it can land in Slack, Discord, a script, or anything that takes a request.</p>
+      <label class="toggle">
+        <input id="webhook-enabled" type="checkbox" ${settings?.webhook_enabled ? "checked" : ""} />
+        <span>Post alerts to a webhook</span>
+      </label>
+      <label class="field">
+        <span>Webhook address</span>
+        <input id="webhook-url" value="${esc(settings?.webhook_url ?? "")}" placeholder="https://hooks.example.com/raqib" />
+      </label>
+      <div class="row-actions">
+        <button class="chip chip-action" id="save-webhook">Save</button>
+        <span class="status-line" id="webhook-status"></span>
       </div>
     </section>
 

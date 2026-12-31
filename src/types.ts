@@ -23,6 +23,9 @@ export type Site = {
   last_status_code: number | null;
   last_latency_ms: number | null;
   last_error: string | null;
+  /** A header a site's WAF can be told to skip, so a walled site can be read. */
+  bypass_name: string | null;
+  bypass_value: string | null;
   sort_order: number;
   created_at: number;
 };

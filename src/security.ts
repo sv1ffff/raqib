@@ -1,4 +1,4 @@
-import { USER_AGENT, describeError, detectWall, hostOf } from "./checks";
+import { USER_AGENT, describeError, detectWall, hostOf, type ExtraHeaders } from "./checks";
 
 /**
  * The security questions a site owner can actually answer from outside:
@@ -44,7 +44,7 @@ const HEADERS: { name: string; ok: (value: string) => boolean; note: string }[] 
   { name: "referrer-policy", ok: (v) => v.length > 3, note: "Controls what leaks in the referer" },
 ];
 
-export async function auditSecurity(siteUrl: string): Promise<SecurityReport> {
+export async function auditSecurity(siteUrl: string, extra?: ExtraHeaders): Promise<SecurityReport> {
   const origin = new URL(siteUrl).origin;
   const host = hostOf(siteUrl);
   const domain = host.split(".").slice(-2).join(".");
@@ -64,7 +64,7 @@ export async function auditSecurity(siteUrl: string): Promise<SecurityReport> {
   try {
     const response = await fetch(siteUrl, {
       redirect: "follow",
-      headers: { "user-agent": USER_AGENT, accept: "text/html" },
+      headers: { "user-agent": USER_AGENT, accept: "text/html", ...(extra ?? {}) },
       signal: AbortSignal.timeout(15000),
       cf: { cacheTtl: 0 },
     } as RequestInit);
@@ -100,7 +100,7 @@ export async function auditSecurity(siteUrl: string): Promise<SecurityReport> {
       try {
         const response = await fetch(`${origin}${probe.path}`, {
           redirect: "manual",
-          headers: { "user-agent": USER_AGENT, accept: "*/*" },
+          headers: { "user-agent": USER_AGENT, accept: "*/*", ...(extra ?? {}) },
           signal: AbortSignal.timeout(8000),
           cf: { cacheTtl: 0 },
         } as RequestInit);

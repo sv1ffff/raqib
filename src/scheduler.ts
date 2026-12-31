@@ -1,7 +1,9 @@
-import { all, batch, first, run } from "./db";
+import { all, batch, first, run, select } from "./db";
 import { allCloudflare, auditSeo, checkHttp, checkLink, checkSsl, crawlLinks, hostOf, runCustomCheck } from "./checks";
 import { auditSecurity } from "./security";
 import { alertsPaused, deliverAlert, getSettings, randomId, type Settings } from "./alerts";
+import { addSample } from "./latency";
+import { confirmFromVantages, majorityUp, vantageLine, type VantageResult } from "./vantage";
 import type { CustomCheck, Env, Incident, Site } from "./types";
 
 const SLOW_MS = 4000;
@@ -12,6 +14,18 @@ const SEO_BATCH = 1;
 const LINK_BATCH = 8;
 
 type SettingsLookup = (userId: string) => Promise<Settings | null>;
+
+/**
+ * The per-site header that a site's own WAF rule can be told to let through.
+ * Every check for that site carries it, so a site behind a bot wall is read
+ * instead of guessed at.
+ */
+export function bypassHeaders(site: Pick<Site, "bypass_name" | "bypass_value">): Record<string, string> | null {
+  const name = (site.bypass_name ?? "").trim();
+  const value = (site.bypass_value ?? "").trim();
+  if (!name || !value) return null;
+  return { [name]: value };
+}
 
 export async function runScheduler(env: Env): Promise<void> {
   const now = Date.now();
@@ -30,6 +44,7 @@ export async function runScheduler(env: Env): Promise<void> {
     ["custom", () => customPass(env, now, settingsFor)],
     ["security", () => securityPass(env, now, settingsFor)],
     ["backfill", () => backfillRollups(env)],
+    ["backfill_hist", () => backfillHistograms(env)],
     ["prune", () => prune(env, now)],
   ];
   for (const [name, stage] of stages) {
@@ -55,20 +70,40 @@ async function httpPass(env: Env, now: number, settingsFor: SettingsLookup) {
 }
 
 async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promise<void> {
+  const extra = bypassHeaders(site);
   const previous = await first<{ detail: string | null; ts: number; ok: number; latency_ms: number | null }>(
     env,
     "SELECT detail, ts, ok, latency_ms FROM checks WHERE site_id = ? AND kind = 'http' ORDER BY ts DESC LIMIT 1",
     [site.id],
   );
-  let result = await checkHttp(site.url);
+  let result = await checkHttp(site.url, extra);
   if (!result.ok) {
     // One failed sample is not a site being down: a dropped connection, a slow
     // origin and a proxy hiccup all look the same as an outage. Ask once more,
     // and let the second answer be the one that counts.
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    const retry = await checkHttp(site.url);
+    const retry = await checkHttp(site.url, extra);
     if (retry.ok) result = retry;
   }
+
+  // Still down: ask three places that are not this one. A monitor with a single
+  // vantage point cannot tell "down" from "down from here", and that difference
+  // is the whole value of the alert.
+  let vantage: VantageResult | null = null;
+  if (!result.ok) {
+    vantage = await confirmFromVantages(site.url);
+    if (majorityUp(vantage) === true && vantage) {
+      const times = vantage.nodes.filter((node) => node.ok && node.ms !== null).map((node) => node.ms as number);
+      const remoteMedian = times.length ? times.sort((a, b) => a - b)[Math.floor(times.length / 2)] : null;
+      result = {
+        ...result,
+        ok: true,
+        error: null,
+        latency: remoteMedian ?? previous?.latency_ms ?? result.latency,
+      };
+    }
+  }
+
   const ts = Date.now();
   const slow = result.ok && result.latency > SLOW_MS;
   // Slow is a trend, not a sample: one 4-second answer from a cold cache is
@@ -80,6 +115,10 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
   const next = ts + Math.max(1, site.interval_minutes) * 60_000;
   const hour = Math.floor(ts / 3_600_000);
   const day = Math.floor(ts / 86_400_000);
+  const vantageLineText = vantageLine(vantage);
+  const localError = result.ok && vantageLineText && !vantage?.nodes.every((node) => node.ok)
+    ? `${result.error ?? "no answer from this network"} — ${vantageLineText}`
+    : result.error;
   const detail = JSON.stringify({
     ttfb: result.ttfb,
     total: result.total,
@@ -91,7 +130,26 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
     dns: result.dns,
     fingerprint: result.fingerprint,
     wall: result.wall,
+    bypass: extra ? Object.keys(extra)[0] ?? null : null,
+    vantage: vantage
+      ? {
+          up: vantage.up,
+          down: vantage.down,
+          answered: vantage.answered,
+          link: vantage.link,
+          nodes: vantage.nodes.slice(0, 4),
+        }
+      : null,
   });
+
+  // The hourly and daily rollups keep a latency histogram next to the sum, so
+  // the chart can show p95 instead of an average that hides the slow tail.
+  const [hourRow, dayRow] = await select<[{ hist: string | null }[], { hist: string | null }[]]>(env, [
+    { sql: "SELECT hist FROM rollup_hourly WHERE site_id = ? AND hour = ?", params: [site.id, hour] },
+    { sql: "SELECT hist FROM rollup_daily WHERE site_id = ? AND day = ?", params: [site.id, day] },
+  ]);
+  const hourHist = addSample(hourRow?.[0]?.hist ?? null, result.latency);
+  const dayHist = addSample(dayRow?.[0]?.hist ?? null, result.latency);
 
   await batch(env, [
     {
@@ -104,7 +162,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
         ts,
         result.status,
         result.latency,
-        result.error,
+        localError,
         status,
         statusChanged ? ts : site.status_since ?? ts,
         next,
@@ -112,16 +170,18 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
       ],
     },
     {
-      sql: `INSERT INTO rollup_hourly (site_id, hour, total, ok, sum_latency, max_latency) VALUES (?, ?, 1, ?, ?, ?)
+      sql: `INSERT INTO rollup_hourly (site_id, hour, total, ok, sum_latency, max_latency, hist) VALUES (?, ?, 1, ?, ?, ?, ?)
             ON CONFLICT(site_id, hour) DO UPDATE SET total = total + 1, ok = ok + excluded.ok,
-              sum_latency = sum_latency + excluded.sum_latency, max_latency = MAX(max_latency, excluded.max_latency)`,
-      params: [site.id, hour, result.ok ? 1 : 0, result.latency, result.latency],
+              sum_latency = sum_latency + excluded.sum_latency, max_latency = MAX(max_latency, excluded.max_latency),
+              hist = excluded.hist`,
+      params: [site.id, hour, result.ok ? 1 : 0, result.latency, result.latency, hourHist],
     },
     {
-      sql: `INSERT INTO rollup_daily (site_id, day, total, ok, sum_latency, max_latency) VALUES (?, ?, 1, ?, ?, ?)
+      sql: `INSERT INTO rollup_daily (site_id, day, total, ok, sum_latency, max_latency, hist) VALUES (?, ?, 1, ?, ?, ?, ?)
             ON CONFLICT(site_id, day) DO UPDATE SET total = total + 1, ok = ok + excluded.ok,
-              sum_latency = sum_latency + excluded.sum_latency, max_latency = MAX(max_latency, excluded.max_latency)`,
-      params: [site.id, day, result.ok ? 1 : 0, result.latency, result.latency],
+              sum_latency = sum_latency + excluded.sum_latency, max_latency = MAX(max_latency, excluded.max_latency),
+              hist = excluded.hist`,
+      params: [site.id, day, result.ok ? 1 : 0, result.latency, result.latency, dayHist],
     },
   ]);
 
@@ -167,6 +227,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
           incidentId: null,
           title: `${site.name} changed`,
           text: `🔵 <b>${escapeHtml(site.name)}</b> changed\n${lines}`,
+          siteUrl: site.url,
         });
       }
     }
@@ -187,13 +248,16 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
       await run(
         env,
         "INSERT INTO incidents (id, site_id, kind, severity, summary, started_at, meta) VALUES (?, ?, 'down', 'critical', ?, ?, ?)",
-        [id, site.id, summary, Date.now(), JSON.stringify({ status: result.status })],
+        [id, site.id, summary, Date.now(), JSON.stringify({ status: result.status, vantage })],
       );
       await deliverAlert(env, settings, {
         siteId: site.id,
         incidentId: id,
         title: `${site.name} is down`,
-        text: `🔴 <b>${escapeHtml(site.name)}</b> is down\n${site.url}\n${escapeHtml(summary)} · ${timeLabel(Date.now())}`,
+        text: `🔴 <b>${escapeHtml(site.name)}</b> is down\n${site.url}\n${escapeHtml(summary)}${
+          vantageLineText ? `\n${escapeHtml(vantageLineText)}` : ""
+        } · ${timeLabel(Date.now())}`,
+        siteUrl: site.url,
       });
     }
   } else {
@@ -210,6 +274,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
           incidentId: open.id,
           title: `${site.name} is back up`,
           text: `🟢 <b>${escapeHtml(site.name)}</b> is back up after ${durationLabel(Date.now() - open.started_at)}`,
+          siteUrl: site.url,
         });
       }
     }
@@ -239,6 +304,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
         incidentId: id,
         title: `${site.name} is slow`,
         text: `🟠 <b>${escapeHtml(site.name)}</b> is slow\n${site.url}\n${result.latency} ms (threshold ${SLOW_MS} ms)`,
+        siteUrl: site.url,
       });
     }
   } else if (result.ok) {
@@ -318,6 +384,7 @@ async function sslPass(env: Env, now: number, settingsFor: SettingsLookup) {
             daysLeft <= 0
               ? `🟣 <b>${escapeHtml(site.name)}</b> certificate has expired`
               : `🟣 <b>${escapeHtml(site.name)}</b> certificate expires in ${daysLeft} days\n${host}`,
+          siteUrl: site.url,
         });
       }
     } else if (open) {
@@ -336,7 +403,7 @@ async function seoPass(env: Env, now: number, settingsFor: SettingsLookup) {
   );
 
   for (const site of due) {
-    const report = await auditSeo(site.url);
+    const report = await auditSeo(site.url, bypassHeaders(site));
     const next = Date.now() + 6 * 3_600_000;
     await run(env, "UPDATE sites SET next_seo_at = ? WHERE id = ?", [next, site.id]);
     if (!report.ok) continue;
@@ -383,6 +450,7 @@ async function seoPass(env: Env, now: number, settingsFor: SettingsLookup) {
         incidentId: id,
         title: `${site.name} SEO dropped`,
         text: `🟡 <b>${escapeHtml(site.name)}</b> SEO\n${escapeHtml(summary)}`,
+        siteUrl: site.url,
       });
     } else if (open && !dropped && !hasHigh) {
       await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
@@ -400,7 +468,7 @@ async function linkPass(env: Env, now: number, settingsFor: SettingsLookup) {
   );
 
   for (const site of crawlDue) {
-    const crawl = await crawlLinks(site.url);
+    const crawl = await crawlLinks(site.url, bypassHeaders(site));
     if (crawl.wall) {
       // The site answers robots with a challenge, so there is nothing honest to
       // crawl. Keep what is already known and try again later rather than
@@ -409,14 +477,22 @@ async function linkPass(env: Env, now: number, settingsFor: SettingsLookup) {
       continue;
     }
     await run(env, "DELETE FROM links WHERE site_id = ?", [site.id]);
-    for (const url of crawl.links) {
-      await run(
+    if (crawl.links.length) {
+      // One round trip for the whole crawl instead of one per link.
+      await batch(
         env,
-        "INSERT OR IGNORE INTO links (site_id, url, status, found_on) VALUES (?, ?, 'pending', ?)",
-        [site.id, url, site.url],
+        crawl.links.map((url) => ({
+          sql: "INSERT OR IGNORE INTO links (site_id, url, status, found_on) VALUES (?, ?, 'pending', ?)",
+          params: [site.id, url, site.url],
+        })),
       );
     }
     await run(env, "UPDATE sites SET next_links_at = ? WHERE id = ?", [Date.now() + 86_400_000, site.id]);
+    await mark(
+      env,
+      `crawl_${site.id}`,
+      JSON.stringify({ pages: crawl.pages, sitemap: crawl.sitemap, links: crawl.links.length, at: Date.now() }),
+    );
   }
 
   const pending = await all<{ id: number; site_id: string; url: string }>(
@@ -425,8 +501,13 @@ async function linkPass(env: Env, now: number, settingsFor: SettingsLookup) {
     [LINK_BATCH],
   );
 
+  const siteCache = new Map<string, Site | null>();
   for (const link of pending) {
-    const result = await checkLink(link.url);
+    if (!siteCache.has(link.site_id)) {
+      siteCache.set(link.site_id, await first<Site>(env, "SELECT * FROM sites WHERE id = ?", [link.site_id]));
+    }
+    const owner = siteCache.get(link.site_id) ?? null;
+    const result = await checkLink(link.url, owner ? bypassHeaders(owner) : null);
     // "blocked" is its own answer: the link was not confirmed broken, it was
     // not confirmed either. It never alerts, and the dashboard says so.
     const status = result.wall ? "blocked" : result.ok ? "ok" : "broken";
@@ -471,6 +552,7 @@ async function linkPass(env: Env, now: number, settingsFor: SettingsLookup) {
           incidentId: id,
           title: `${site.name} has broken links`,
           text: `🟠 <b>${escapeHtml(site.name)}</b> has ${broken.length} broken link${broken.length === 1 ? "" : "s"}\n${escapeHtml(broken[0].url)}`,
+          siteUrl: site.url,
         });
       } else if (broken.length === 0 && open) {
         await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
@@ -491,7 +573,8 @@ async function customPass(env: Env, now: number, settingsFor: SettingsLookup) {
 }
 
 async function customOne(env: Env, check: CustomCheck, settingsFor: SettingsLookup): Promise<void> {
-  const result = await runCustomCheck(check.kind, check.url, check.expect);
+  const site = await first<Site>(env, "SELECT * FROM sites WHERE id = ?", [check.site_id]);
+  const result = await runCustomCheck(check.kind, check.url, check.expect, site ? bypassHeaders(site) : null);
   const ts = Date.now();
   const next = ts + Math.max(1, check.interval_minutes) * 60_000;
 
@@ -513,7 +596,6 @@ async function customOne(env: Env, check: CustomCheck, settingsFor: SettingsLook
     },
   ]);
 
-  const site = await first<Site>(env, "SELECT * FROM sites WHERE id = ?", [check.site_id]);
   if (!site) return;
   const open = await first<Incident>(
     env,
@@ -543,6 +625,7 @@ async function customOne(env: Env, check: CustomCheck, settingsFor: SettingsLook
       incidentId: id,
       title: `${site.name} ${check.name} failed`,
       text: `🟠 <b>${escapeHtml(site.name)}</b> · ${escapeHtml(check.name)}\n${escapeHtml(result.note)}\n${check.url}`,
+      siteUrl: site.url,
     });
   } else if (result.ok && open) {
     await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [ts, open.id]);
@@ -666,7 +749,7 @@ async function securityPass(env: Env, now: number, settingsFor: SettingsLookup) 
     [now],
   );
   await mapLimit(due, 1, async (site) => {
-    const report = await auditSecurity(site.url);
+    const report = await auditSecurity(site.url, bypassHeaders(site));
     await run(env, "UPDATE sites SET next_security_at = ? WHERE id = ?", [Date.now() + 86_400_000, site.id]);
     if (!report.ok) return;
 
@@ -702,6 +785,7 @@ async function securityPass(env: Env, now: number, settingsFor: SettingsLookup) 
         incidentId: id,
         title: `${site.name} is exposing files`,
         text: `🔴 <b>${escapeHtml(site.name)}</b> is serving files it should not\n${escapeHtml(summary)}`,
+        siteUrl: site.url,
       });
     } else if (!serious.length && open) {
       await run(env, "UPDATE incidents SET resolved_at = ? WHERE id = ?", [Date.now(), open.id]);
@@ -737,6 +821,49 @@ async function backfillRollups(env: Env): Promise<void> {
        sum_latency = excluded.sum_latency, max_latency = excluded.max_latency`,
   );
   await mark(env, "rollup_backfill_at", String(Date.now()));
+}
+
+/**
+ * The raw checks that are still on disk predate the histograms, so the tail of
+ * the chart would open empty. Fold the last three days of samples into the
+ * hourly and daily rollups once, then stop.
+ */
+async function backfillHistograms(env: Env): Promise<void> {
+  const done = await first<{ value: string }>(env, "SELECT value FROM meta WHERE key = 'rollup_hist_backfill_at'");
+  if (done) return;
+  const since = Date.now() - 3 * 86_400_000;
+  const rows = await all<{ site_id: string; ts: number; latency_ms: number | null }>(
+    env,
+    "SELECT site_id, ts, latency_ms FROM checks WHERE kind = 'http' AND ts >= ? AND latency_ms IS NOT NULL",
+    [since],
+  );
+  const hours = new Map<string, string>();
+  const days = new Map<string, string>();
+  for (const row of rows) {
+    const hourKey = `${row.site_id}:${Math.floor(row.ts / 3_600_000)}`;
+    const dayKey = `${row.site_id}:${Math.floor(row.ts / 86_400_000)}`;
+    hours.set(hourKey, addSample(hours.get(hourKey) ?? null, row.latency_ms));
+    days.set(dayKey, addSample(days.get(dayKey) ?? null, row.latency_ms));
+  }
+  const statements: { sql: string; params: unknown[] }[] = [];
+  for (const [key, hist] of hours) {
+    const [siteId, hour] = key.split(":");
+    statements.push({
+      sql: "UPDATE rollup_hourly SET hist = ? WHERE site_id = ? AND hour = ?",
+      params: [hist, siteId, Number(hour)],
+    });
+  }
+  for (const [key, hist] of days) {
+    const [siteId, day] = key.split(":");
+    statements.push({
+      sql: "UPDATE rollup_daily SET hist = ? WHERE site_id = ? AND day = ?",
+      params: [hist, siteId, Number(day)],
+    });
+  }
+  for (let i = 0; i < statements.length; i += 200) {
+    await batch(env, statements.slice(i, i + 200));
+  }
+  await mark(env, "rollup_hist_backfill_at", String(Date.now()));
 }
 
 /* -------------------------------- pruning ------------------------------ */

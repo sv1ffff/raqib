@@ -25,7 +25,7 @@ CONTENT_TYPES = {
     ".woff2": "font/woff2",
 }
 
-MODULE_ORDER = ["assets", "schema", "db", "auth", "signup", "alerts", "badge", "checks", "security", "releases", "scheduler", "api"]
+MODULE_ORDER = ["assets", "schema", "db", "auth", "signup", "alerts", "badge", "checks", "latency", "vantage", "security", "releases", "scheduler", "api"]
 
 
 def build_assets() -> int:

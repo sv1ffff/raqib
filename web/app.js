@@ -496,6 +496,46 @@ function wireSite(data) {
       button.textContent = "Failed";
     }
   });
+  document.getElementById("generate-bypass")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const status = document.getElementById("bypass-status");
+    const rotating = button.textContent.includes("Rotate");
+    if (rotating && !confirm("Rotating replaces the header. The old rule stops matching until you update it.")) return;
+    button.disabled = true;
+    try {
+      await api.siteBypass(site.id, "generate");
+      await route();
+    } catch (error) {
+      status.textContent = error.message;
+      button.disabled = false;
+    }
+  });
+  document.getElementById("test-bypass")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const status = document.getElementById("bypass-status");
+    button.disabled = true;
+    status.textContent = "Asking the site with the header…";
+    try {
+      const result = await api.siteBypass(site.id, "test");
+      status.textContent = result.message;
+    } catch (error) {
+      status.textContent = error.message;
+    }
+    button.disabled = false;
+  });
+  document.getElementById("copy-bypass")?.addEventListener("click", async (event) => {
+    const code = document.querySelector(".bypass-code");
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code.textContent.trim());
+      event.currentTarget.textContent = "Copied";
+      setTimeout(() => {
+        event.currentTarget.textContent = "Copy";
+      }, 1600);
+    } catch {
+      /* the text is selectable either way */
+    }
+  });
   document.getElementById("site-menu")?.addEventListener("click", () => siteSettingsDialog(site));
 }
 
@@ -533,6 +573,34 @@ function wireSettings() {
     });
     note.textContent = "Saved";
     setTimeout(() => (note.textContent = ""), 2000);
+  });
+  document.getElementById("save-email")?.addEventListener("click", async () => {
+    const note = document.getElementById("email-status");
+    note.textContent = "Saving…";
+    try {
+      await api.saveSettings({
+        email_alerts: document.getElementById("email-alerts").checked,
+        alert_email: document.getElementById("alert-email").value.trim() || null,
+      });
+      note.textContent = "Saved";
+    } catch (error) {
+      note.textContent = error.message;
+    }
+    setTimeout(() => (note.textContent = ""), 2200);
+  });
+  document.getElementById("save-webhook")?.addEventListener("click", async () => {
+    const note = document.getElementById("webhook-status");
+    note.textContent = "Saving…";
+    try {
+      await api.saveSettings({
+        webhook_enabled: document.getElementById("webhook-enabled").checked,
+        webhook_url: document.getElementById("webhook-url").value.trim() || null,
+      });
+      note.textContent = "Saved";
+    } catch (error) {
+      note.textContent = error.message;
+    }
+    setTimeout(() => (note.textContent = ""), 2200);
   });
   document.getElementById("logout")?.addEventListener("click", async () => {
     await api.logout();

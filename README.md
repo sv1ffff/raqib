@@ -2,7 +2,7 @@
 
 **رقـيـب** — one place that watches every site you run.
 
-raqib checks each site on a schedule and tells you the moment something goes wrong: the site stops answering, it gets slow, its TLS certificate is about to expire, its SEO basics break, or a link on it dies. Alerts land in the dashboard and, when you connect a bot, in Telegram.
+raqib checks each site on a schedule and tells you the moment something goes wrong: the site stops answering, it gets slow, its TLS certificate is about to expire, its SEO basics break, or a link on it dies. Alerts land in the dashboard and go out on whichever channels you turn on: Telegram, email, or a JSON webhook.
 
 Live at **https://raqib.saiff.cyou**
 
@@ -36,9 +36,18 @@ scan daily, custom checks and change detection on every uptime check.
 | Uptime & latency | HTTP status, response time, redirects, bot-walled responses | every 5 minutes |
 | Certificate | Real certificate expiry for the host, read from public certificate transparency logs | every 12 hours |
 | SEO | Title, meta description, canonical, `noindex`, H1s, image alt text, thin content, `robots.txt`, sitemap | every 6 hours |
-| Broken links | Crawls the homepage, follows internal links, reports 4xx/5xx and timeouts — a bot-protection challenge is recorded as blocked, never as broken | daily |
+| Broken links | Crawls from the sitemap and the home page, follows internal links two levels deep (up to 150), reports 4xx/5xx and timeouts — a bot-protection challenge is recorded as blocked, never as broken | daily |
+| Second opinion | A failed uptime check is asked again from three other countries before it counts; a majority decides | on failure only |
 
-A failed answer is asked once more before it counts, and a link has to fail twice before it is called broken: a dropped connection, a slow origin or a challenge page is not a site that is down.
+A failed answer is asked once more before it counts, and a link has to fail twice before it is called broken: a dropped connection, a slow origin or a challenge page is not a site that is down. If the second answer is a failure too, raqib asks [check-host.net](https://check-host.net) to try the same address from three other countries. A majority of those answers decides, so "down" means the site is down rather than "down from Cloudflare", and the alert says which locations answered.
+
+## The slow tail
+
+Every hour and every day keeps a latency histogram next to the sum, so the dashboard can show **p95** beside the average — the number that says what the unluckiest visitor in twenty waited. An average of 470 ms can hide nine 80 ms answers and one four-second answer; p95 cannot.
+
+## Sites behind a bot wall
+
+A site that answers robots with a Cloudflare challenge cannot be read by the SEO audit or the crawl. Give it a bypass header (one click on the site page), then add one rule on that site's own WAF: when the header is present, skip the managed challenge. Every check raqib makes for that site carries the header, and **Test bypass** asks the site twice — with the header and without it — so you know whether the rule is actually matching.
 
 Every failed check opens an **incident**; the incident closes itself when the site recovers. You get one alert when it opens and one when it closes, never a stream of repeats.
 
@@ -81,10 +90,15 @@ defacement and alerts.
 
 ## What it cannot see
 
-A Cloudflare Worker cannot open a raw TLS socket, so the negotiated TLS
-version, ALPN, the peer certificate chain and the connect/TLS split are not
-observable from here, and neither is HTTP/3. The certificate card says so
-rather than showing a blank field.
+A Cloudflare Worker cannot open a raw TLS socket to a proxied host, so the
+negotiated TLS version, ALPN, the peer certificate chain and the connect/TLS
+split are not observable from here, and neither is HTTP/3. The certificate card
+says so rather than showing a blank field. Certificate expiry comes from
+transparency logs rather than a handshake: fast, and correct about the date, but
+it cannot tell you what chain a browser is actually served.
+
+What it does now see: a second and third opinion on every failure, the p95 tail
+rather than only the average, and the inside of a site that walls robots.
 
 ## API
 
@@ -141,6 +155,10 @@ python3 scripts/deploy.py    # uploads the worker, sets the cron, attaches the d
 `scripts/deploy.py` expects a Cloudflare API token in `$TOKEN_FILE` and your account and zone ids at the top of the file. The worker needs two bindings: the `DB` Durable Object namespace and `OWNER_EMAIL`, the address that owns the instance. Signup codes go out through [Resend](https://resend.com); set the API key and the Turnstile secret once with `POST /api/admin/secret?t=$SETUP_TOKEN` after deploying.
 
 The first visit to a fresh deployment opens a setup screen; the account it creates is the owner.
+
+## Alert channels
+
+Telegram, email and a webhook can each be switched on in **Settings**; an alert goes to every channel that is on. Email uses the same sender the sign-in codes come from, and the webhook is a JSON `POST` with `event`, `title`, `text`, `site_id`, `site_url`, `incident_id` and `ts`, which is enough to drive Slack, Discord or a script. One channel being down is not a silent monitor any more.
 
 ## Telegram alerts
 

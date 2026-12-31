@@ -26,6 +26,14 @@ const WALL_MARKERS: RegExp[] = [
 
 const WALL_TITLES = /just a moment|attention required|security check|verifying you are human|access denied/i;
 
+/**
+ * The one extra header a site's own WAF can be told to let through. It travels
+ * with every request raqib makes for that site - the uptime check, the SEO
+ * audit, the crawl and the link checks - because a wall does not care which
+ * check is asking.
+ */
+export type ExtraHeaders = Record<string, string> | null | undefined;
+
 export type Wall = { wall: boolean; vendor: string | null };
 
 /** Is this response a bot-protection interstitial rather than the site itself? */
@@ -128,7 +136,7 @@ export async function resolveDns(host: string): Promise<DnsInfo> {
   }
 }
 
-export async function checkHttp(url: string): Promise<HttpResult> {
+export async function checkHttp(url: string, extra?: ExtraHeaders): Promise<HttpResult> {
   const started = Date.now();
   const dnsPromise = resolveDns(hostOf(url));
   const chain: Hop[] = [];
@@ -147,6 +155,7 @@ export async function checkHttp(url: string): Promise<HttpResult> {
           "user-agent": USER_AGENT,
           accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
           "cache-control": "no-cache",
+          ...(extra ?? {}),
         },
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
         cf: { cacheTtl: 0, cacheEverything: false },
@@ -440,7 +449,7 @@ export type SeoReport = {
   error: string | null;
 };
 
-export async function auditSeo(siteUrl: string): Promise<SeoReport> {
+export async function auditSeo(siteUrl: string, extra?: ExtraHeaders): Promise<SeoReport> {
   const empty: SeoReport = {
     ok: false,
     score: 0,
@@ -464,7 +473,7 @@ export async function auditSeo(siteUrl: string): Promise<SeoReport> {
   try {
     const response = await fetch(siteUrl, {
       redirect: "follow",
-      headers: { "user-agent": USER_AGENT, accept: "text/html" },
+      headers: { "user-agent": USER_AGENT, accept: "text/html", ...(extra ?? {}) },
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       cf: { cacheTtl: 0 },
     } as RequestInit);
@@ -545,7 +554,7 @@ export async function auditSeo(siteUrl: string): Promise<SeoReport> {
   let sitemapUrls = 0;
   try {
     const robotsRes = await fetch(`${origin}/robots.txt`, {
-      headers: { "user-agent": USER_AGENT },
+      headers: { "user-agent": USER_AGENT, ...(extra ?? {}) },
       signal: AbortSignal.timeout(8000),
       cf: { cacheTtl: 0 },
     } as RequestInit);
@@ -554,7 +563,7 @@ export async function auditSeo(siteUrl: string): Promise<SeoReport> {
       robotsTxt = /user-agent:/i.test(text);
       const sitemapLine = /sitemap:\s*(\S+)/i.exec(text);
       const sitemapUrl = sitemapLine ? sitemapLine[1] : `${origin}/sitemap.xml`;
-      sitemapUrls = await countSitemap(sitemapUrl);
+      sitemapUrls = await countSitemap(sitemapUrl, extra);
     } else {
       await robotsRes.body?.cancel();
     }
@@ -563,7 +572,7 @@ export async function auditSeo(siteUrl: string): Promise<SeoReport> {
   }
   if (!robotsTxt) penalize(4, "robots", "low", "robots.txt missing");
   if (sitemapUrls === 0) {
-    sitemapUrls = await countSitemap(`${origin}/sitemap.xml`);
+    sitemapUrls = await countSitemap(`${origin}/sitemap.xml`, extra);
   }
   if (sitemapUrls === 0) penalize(8, "sitemap", "medium", "No sitemap URLs found");
 
@@ -587,10 +596,10 @@ export async function auditSeo(siteUrl: string): Promise<SeoReport> {
   };
 }
 
-async function countSitemap(url: string): Promise<number> {
+async function countSitemap(url: string, extra?: ExtraHeaders): Promise<number> {
   try {
     const response = await fetch(url, {
-      headers: { "user-agent": USER_AGENT },
+      headers: { "user-agent": USER_AGENT, ...(extra ?? {}) },
       signal: AbortSignal.timeout(8000),
       cf: { cacheTtl: 0 },
     } as RequestInit);
@@ -638,28 +647,22 @@ function codePoint(value: number): string {
 /* Link crawler                                                       */
 /* ------------------------------------------------------------------ */
 
-export async function crawlLinks(siteUrl: string): Promise<{ links: string[]; wall: boolean }> {
-  let html = "";
-  try {
-    const response = await fetch(siteUrl, {
-      redirect: "follow",
-      headers: { "user-agent": USER_AGENT, accept: "text/html" },
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-      cf: { cacheTtl: 0 },
-    } as RequestInit);
-    if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      return { links: [], wall: detectWall(response.status, response.headers, text).wall };
-    }
-    html = (await response.text()).slice(0, MAX_HTML_BYTES);
-    // A challenge served with a 200 is still a challenge: crawling it would
-    // report a site with no links at all.
-    if (detectWall(response.status, response.headers, html).wall) return { links: [], wall: true };
-  } catch {
-    return { links: [], wall: false };
-  }
-  const base = new URL(siteUrl);
-  const found = new Set<string>();
+export type CrawlResult = {
+  links: string[];
+  wall: boolean;
+  /** Pages actually fetched, so the dashboard can say how deep the crawl went. */
+  pages: number;
+  /** Addresses taken from the sitemap rather than from a link on a page. */
+  sitemap: number;
+};
+
+const CRAWL_PAGES = 12;
+const CRAWL_LINKS = 150;
+const CRAWL_CONCURRENCY = 4;
+
+const ASSET = /\.(png|jpe?g|gif|svg|webp|avif|ico|pdf|zip|rar|7z|mp4|mp3|wav|mov|css|js|mjs|json|xml|txt|woff2?|ttf|eot)$/i;
+
+function linksIn(html: string, base: URL, into: Set<string>): void {
   const re = /<a\b[^>]*href\s*=\s*["']([^"'#]+)["']/gi;
   let match: RegExpExecArray | null;
   while ((match = re.exec(html))) {
@@ -674,16 +677,146 @@ export async function crawlLinks(siteUrl: string): Promise<{ links: string[]; wa
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
     if (url.hostname !== base.hostname) continue;
+    if (ASSET.test(url.pathname)) continue;
     url.hash = "";
-    const normalized = url.toString().replace(/\/$/, "");
-    if (normalized === siteUrl.replace(/\/$/, "")) continue;
-    if (/\.(png|jpe?g|gif|svg|webp|avif|ico|pdf|zip|mp4|mp3|css|js|json|xml|txt)$/i.test(url.pathname)) {
-      continue;
-    }
-    found.add(normalized);
-    if (found.size >= 60) break;
+    into.add(url.toString().replace(/\/$/, ""));
   }
-  return { links: [...found], wall: false };
+}
+
+/** Every <loc> in a sitemap or a sitemap index, one level deep. */
+async function sitemapLinks(siteUrl: string, extra?: ExtraHeaders): Promise<string[]> {
+  const base = new URL(siteUrl);
+  const found: string[] = [];
+  const read = async (target: string): Promise<string | null> => {
+    try {
+      const response = await fetch(target, {
+        headers: { "user-agent": USER_AGENT, accept: "application/xml,text/xml,*/*;q=0.8", ...(extra ?? {}) },
+        signal: AbortSignal.timeout(8000),
+        cf: { cacheTtl: 0 },
+      } as RequestInit);
+      if (!response.ok) {
+        await response.body?.cancel();
+        return null;
+      }
+      return (await response.text()).slice(0, 500_000);
+    } catch {
+      return null;
+    }
+  };
+  const candidates: string[] = [];
+  const robots = await read(`${base.origin}/robots.txt`);
+  if (robots) {
+    for (const line of robots.split("\n")) {
+      const match = /^\s*sitemap:\s*(\S+)/i.exec(line);
+      if (match) candidates.push(match[1]);
+    }
+  }
+  if (!candidates.length) candidates.push(`${base.origin}/sitemap.xml`);
+  for (const candidate of candidates.slice(0, 3)) {
+    const xml = await read(candidate);
+    if (!xml) continue;
+    const locs = [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((match) => match[1]);
+    // A sitemap index points at more sitemaps; read the first few of those too.
+    const nested = locs.filter((loc) => /\.xml(\?|$)/i.test(loc)).slice(0, 3);
+    for (const loc of locs) {
+      if (/\.xml(\?|$)/i.test(loc)) continue;
+      try {
+        const url = new URL(loc);
+        if (url.hostname === base.hostname && !ASSET.test(url.pathname)) found.push(url.toString().replace(/\/$/, ""));
+      } catch {
+        /* a malformed line in somebody's sitemap is not our problem */
+      }
+    }
+    for (const index of nested) {
+      const inner = await read(index);
+      if (!inner) continue;
+      for (const loc of [...inner.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((match) => match[1])) {
+        try {
+          const url = new URL(loc);
+          if (url.hostname === base.hostname && !ASSET.test(url.pathname)) found.push(url.toString().replace(/\/$/, ""));
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  return [...new Set(found)];
+}
+
+/**
+ * The crawl used to read the home page and stop, which on a site whose home
+ * page is a landing screen found a handful of links and called it a day. It now
+ * starts from the sitemap as well as the home page, follows internal links two
+ * levels deep, and stops at a page budget instead of a link budget, so a real
+ * site gets a real audit and a single-page app still gets its sitemap read.
+ */
+export async function crawlLinks(siteUrl: string, extra?: ExtraHeaders): Promise<CrawlResult> {
+  const base = new URL(siteUrl);
+  const home = siteUrl.replace(/\/$/, "");
+  const found = new Set<string>();
+  const queue: string[] = [];
+  const seen = new Set<string>();
+  let wall = false;
+  let pages = 0;
+
+  const fromSitemap = await sitemapLinks(siteUrl, extra);
+  for (const link of fromSitemap) found.add(link);
+
+  const first = await fetchPage(home, extra);
+  if (first.wall) return { links: [], wall: true, pages: 0, sitemap: 0 };
+  pages += 1;
+  if (first.html) {
+    linksIn(first.html, base, found);
+    queue.push(...[...found].slice(0, CRAWL_LINKS));
+  }
+  if (!queue.length) queue.push(...fromSitemap.slice(0, CRAWL_LINKS));
+
+  while (queue.length && pages < CRAWL_PAGES && !wall) {
+    const batch = queue.splice(0, CRAWL_CONCURRENCY).filter((url) => !seen.has(url));
+    const results = await Promise.all(
+      batch.map(async (url) => {
+        seen.add(url);
+        return { url, page: await fetchPage(url, extra) };
+      }),
+    );
+    for (const { page } of results) {
+      if (page.wall) {
+        // The site walls robots part way in: everything found so far is still
+        // true, and the crawl stops rather than reporting an empty site.
+        wall = pages <= 1;
+        continue;
+      }
+      pages += 1;
+      if (page.html) linksIn(page.html, base, found);
+    }
+    for (const url of [...found]) {
+      if (seen.size + queue.length >= CRAWL_LINKS) break;
+      if (!seen.has(url) && !queue.includes(url)) queue.push(url);
+    }
+  }
+
+  const links = [...found].filter((url) => url !== home).slice(0, CRAWL_LINKS);
+  return { links, wall, pages, sitemap: fromSitemap.length };
+}
+
+async function fetchPage(url: string, extra?: ExtraHeaders): Promise<{ html: string; wall: boolean }> {
+  try {
+    const response = await fetch(url, {
+      redirect: "follow",
+      headers: { "user-agent": USER_AGENT, accept: "text/html", ...(extra ?? {}) },
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      cf: { cacheTtl: 0 },
+    } as RequestInit);
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      return { html: "", wall: detectWall(response.status, response.headers, text).wall };
+    }
+    const html = (await response.text()).slice(0, MAX_HTML_BYTES);
+    if (detectWall(response.status, response.headers, html).wall) return { html: "", wall: true };
+    return { html, wall: false };
+  } catch {
+    return { html: "", wall: false };
+  }
 }
 
 export async function extractLinks(siteUrl: string): Promise<string[]> {
@@ -697,11 +830,12 @@ const LINK_BODY_CAP = 64_000;
 async function linkAttempt(
   url: string,
   method: "HEAD" | "GET",
+  extra?: ExtraHeaders,
 ): Promise<{ status: number; headers: Headers; body: string }> {
   const response = await fetch(url, {
     method,
     redirect: "follow",
-    headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
+    headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml,*/*;q=0.8", ...(extra ?? {}) },
     signal: AbortSignal.timeout(12000),
     cf: { cacheTtl: 0 },
   } as RequestInit);
@@ -742,7 +876,7 @@ async function linkAttempt(
  * strength of one answer: a slow origin, a dropped connection and a proxy
  * hiccup all look like a 500 the first time.
  */
-export async function checkLink(url: string): Promise<LinkResult> {
+export async function checkLink(url: string, extra?: ExtraHeaders): Promise<LinkResult> {
   const classify = (status: number, headers: Headers, body: string): LinkResult => {
     if (detectWall(status, headers, body).wall) {
       return { status, ok: true, note: "behind bot protection", wall: true };
@@ -755,20 +889,20 @@ export async function checkLink(url: string): Promise<LinkResult> {
   };
 
   try {
-    let attempt = await linkAttempt(url, "HEAD");
+    let attempt = await linkAttempt(url, "HEAD", extra);
     if (attempt.status === 400 || attempt.status === 403 || attempt.status === 405 || attempt.status === 429 || attempt.status === 501 || attempt.status === 503) {
-      attempt = await linkAttempt(url, "GET");
+      attempt = await linkAttempt(url, "GET", extra);
     }
     const first = classify(attempt.status, attempt.headers, attempt.body);
     if (first.ok) return first;
 
     await new Promise((resolve) => setTimeout(resolve, 1200));
-    const second = await linkAttempt(url, "GET");
+    const second = await linkAttempt(url, "GET", extra);
     return classify(second.status, second.headers, second.body);
   } catch (e) {
     try {
       await new Promise((resolve) => setTimeout(resolve, 1200));
-      const retry = await linkAttempt(url, "GET");
+      const retry = await linkAttempt(url, "GET", extra);
       return classify(retry.status, retry.headers, retry.body);
     } catch (retryError) {
       return { status: null, ok: false, note: describeError(retryError ?? e), wall: false };
@@ -794,12 +928,13 @@ export async function runCustomCheck(
   kind: string,
   url: string,
   expect: string | null,
+  extra?: ExtraHeaders,
 ): Promise<CustomResult> {
   const started = Date.now();
   const want = (expect ?? "").trim();
   try {
     if (kind === "redirect") {
-      const result = await checkHttp(url);
+      const result = await checkHttp(url, extra);
       const finalUrl = result.finalUrl ?? url;
       const landed = !want || trimSlash(finalUrl) === trimSlash(want) || trimSlash(finalUrl).startsWith(trimSlash(want));
       if (result.wall) {
@@ -819,6 +954,7 @@ export async function runCustomCheck(
       headers: {
         "user-agent": USER_AGENT,
         accept: kind === "json" ? "application/json, text/plain;q=0.8" : "text/html, */*;q=0.8",
+        ...(extra ?? {}),
       },
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       cf: { cacheTtl: 0 },
