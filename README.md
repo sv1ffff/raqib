@@ -36,7 +36,7 @@ scan daily, custom checks and change detection on every uptime check.
 | Uptime & latency | HTTP status, response time, redirects, bot-walled responses | every 5 minutes |
 | Certificate | Real certificate expiry for the host, read from public certificate transparency logs | every 12 hours |
 | SEO | Title, meta description, canonical, `noindex`, H1s, image alt text, thin content, `robots.txt`, sitemap | every 6 hours |
-| Broken links | Crawls from the sitemap and the home page, follows internal links two levels deep (up to 150), reports 4xx/5xx and timeouts — a bot-protection challenge is recorded as blocked, never as broken | daily |
+| Broken links | Crawls from the sitemap and the home page, follows internal links across up to twelve pages (up to 150 links), reports 4xx/5xx and timeouts — a bot-protection challenge is recorded as blocked, never as broken | daily |
 | Second opinion | A failed uptime check is asked again from three other countries before it counts; a majority decides | on failure only |
 
 A failed answer is asked once more before it counts, and a link has to fail twice before it is called broken: a dropped connection, a slow origin or a challenge page is not a site that is down. If the second answer is a failure too, raqib asks [check-host.net](https://check-host.net) to try the same address from three other countries. A majority of those answers decides, so "down" means the site is down rather than "down from Cloudflare", and the alert says which locations answered.

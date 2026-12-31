@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Deploy raqib to Cloudflare Workers using the account API token from the vault file."""
+"""Deploy raqib to Cloudflare Workers using the account API token."""
 import json
 import mimetypes
 import pathlib
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -12,7 +13,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOKEN_FILE = pathlib.Path("/home/sandbox/.vault/cloudflare-api-token-saiff-cyou-582fae/password")
 ACCOUNT_ID = "93bd355a427fed58a6abbe31101db94b"
 ZONE_ID = "db276912a608dc85e1f48073df0045ec"
-import os
 WORKER_NAME = os.environ.get("RAQIB_WORKER", "raqib")
 HOSTNAME = "raqib.saiff.cyou"
 API = "https://api.cloudflare.com/client/v4"
@@ -20,7 +20,20 @@ SETUP_TOKEN_FILE = pathlib.Path("/tmp/setup-token")
 SETUP_TOKEN = SETUP_TOKEN_FILE.read_text().strip() if SETUP_TOKEN_FILE.exists() else ""
 
 
+# Where the token comes from, in order: an environment variable, a file at
+# /tmp/cf-token, then the vault path this script has always used.
+TOKEN_ENV = "CF_API_TOKEN"
+FALLBACK_FILE = pathlib.Path("/tmp/cf-token")
+
+
 def token() -> str:
+    from_env = os.environ.get(TOKEN_ENV, "").strip()
+    if from_env:
+        return from_env
+    if FALLBACK_FILE.exists():
+        value = FALLBACK_FILE.read_text(encoding="utf-8").strip()
+        if value:
+            return value
     return TOKEN_FILE.read_text(encoding="utf-8").strip()
 
 

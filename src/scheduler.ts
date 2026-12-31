@@ -93,11 +93,16 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
   if (!result.ok) {
     vantage = await confirmFromVantages(site.url);
     if (majorityUp(vantage) === true && vantage) {
-      const times = vantage.nodes.filter((node) => node.ok && node.ms !== null).map((node) => node.ms as number);
-      const remoteMedian = times.length ? times.sort((a, b) => a - b)[Math.floor(times.length / 2)] : null;
+      const answered = vantage.nodes.filter((node) => node.ok);
+      const times = answered.filter((node) => node.ms !== null).map((node) => node.ms as number).sort((a, b) => a - b);
+      const remoteMedian = times.length ? times[Math.floor(times.length / 2)] : null;
+      // The site answered somewhere, so the status code that counts is the one
+      // a real visitor got, not the one this network was refused.
+      const remoteStatus = answered.find((node) => node.status !== null)?.status ?? result.status;
       result = {
         ...result,
         ok: true,
+        status: remoteStatus,
         error: null,
         latency: remoteMedian ?? previous?.latency_ms ?? result.latency,
       };
