@@ -337,7 +337,11 @@ export function sitePage(data) {
                   `<div class="link-row"><span class="check-code">${link.http_status ?? "—"}</span><span class="link-url">${esc(link.url)}</span></div>`,
               )
               .join("")}</div>`
-          : `<div class="empty">No broken links found in the last crawl.</div>`
+          : `<div class="empty">${
+              links.counts?.blocked
+                ? `${links.counts.blocked} link${links.counts.blocked === 1 ? "" : "s"} sit behind bot protection, so they could not be checked.`
+                : "No broken links found in the last crawl."
+            }</div>`
       }
     </section>
 
