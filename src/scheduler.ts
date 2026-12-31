@@ -90,6 +90,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
   // vantage point cannot tell "down" from "down from here", and that difference
   // is the whole value of the alert.
   let vantage: VantageResult | null = null;
+  const localFailure = result.error;
   if (!result.ok) {
     vantage = await confirmFromVantages(site.url);
     if (majorityUp(vantage) === true && vantage) {
@@ -121,9 +122,12 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
   const hour = Math.floor(ts / 3_600_000);
   const day = Math.floor(ts / 86_400_000);
   const vantageLineText = vantageLine(vantage);
-  const localError = result.ok && vantageLineText && !vantage?.nodes.every((node) => node.ok)
-    ? `${result.error ?? "no answer from this network"} — ${vantageLineText}`
-    : result.error;
+  // When the site answered somewhere else, the local failure is still worth
+  // recording: "down from here, up from three other places" is the useful fact.
+  const localError =
+    result.ok && vantageLineText && vantage && vantage.down > 0
+      ? `${localFailure ?? "no answer from this network"} — ${vantageLineText}`
+      : result.error;
   const detail = JSON.stringify({
     ttfb: result.ttfb,
     total: result.total,
