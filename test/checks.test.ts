@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { auditSeo, checkHttp, describeError, extractLinks, hostOf } from "../src/checks";
+import { auditSeo, checkHttp, checkLink, crawlLinks, describeError, detectWall, extractLinks, hostOf } from "../src/checks";
 
 type Routes = Record<string, () => Response | Promise<Response>>;
 
@@ -183,5 +183,95 @@ describe("extractLinks", () => {
   it("returns nothing when the page does not load", async () => {
     stubFetch({ "https://example.com": () => new Response("", { status: 500 }) });
     expect(await extractLinks("https://example.com")).toEqual([]);
+  });
+});
+
+const challengePage = `<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head>
+<body><div id="challenge-stage"><h1>manhajx.online</h1><p>Checking your browser before accessing manhajx.online.</p>
+<p>Enable JavaScript and cookies to continue</p></div>
+<script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>`;
+
+describe("detectWall", () => {
+  it("knows a managed challenge by its header", () => {
+    expect(detectWall(403, new Headers({ "cf-mitigated": "challenge" }), "").wall).toBe(true);
+  });
+
+  it("knows the interstitial by its words when no header says so", () => {
+    expect(detectWall(403, new Headers(), challengePage).wall).toBe(true);
+    expect(detectWall(503, new Headers(), challengePage).wall).toBe(true);
+    expect(detectWall(429, new Headers(), challengePage).wall).toBe(true);
+  });
+
+  it("knows a challenge served with a 200", () => {
+    expect(detectWall(200, new Headers(), challengePage).wall).toBe(true);
+  });
+
+  it("leaves a real page alone, even one that talks about challenges", () => {
+    const article = `<html><head><title>How bot walls work</title></head><body><p>Checking your browser before accessing is what a challenge does.</p></body></html>`;
+    expect(detectWall(200, new Headers(), article).wall).toBe(false);
+  });
+
+  it("leaves a plain 404 and a plain 500 alone", () => {
+    expect(detectWall(404, new Headers(), "<html><title>Not found</title></html>").wall).toBe(false);
+    expect(detectWall(500, new Headers(), "<html><title>Server error</title></html>").wall).toBe(false);
+  });
+});
+
+describe("checkLink", () => {
+  it("calls a challenged page fine, and says why", async () => {
+    stubFetch({
+      "https://manhajx.online/courses": () =>
+        new Response(challengePage, { status: 403, headers: { "content-type": "text/html" } }),
+    });
+    const result = await checkLink("https://manhajx.online/courses");
+    expect(result).toMatchObject({ ok: true, status: 403, wall: true });
+    expect(result.note).toContain("bot protection");
+  });
+
+  it("does not call a page broken when the origin blips once", async () => {
+    let calls = 0;
+    stubFetch({
+      "https://example.com/flaky": () => {
+        calls += 1;
+        return calls === 1 ? new Response("", { status: 500 }) : new Response("ok", { status: 200 });
+      },
+    });
+    const result = await checkLink("https://example.com/flaky");
+    expect(result).toMatchObject({ ok: true, status: 200 });
+  });
+
+  it("calls a page that is really gone broken", async () => {
+    stubFetch({
+      "https://example.com/gone": () => new Response("not here", { status: 404, headers: { "content-type": "text/html" } }),
+    });
+    const result = await checkLink("https://example.com/gone");
+    expect(result).toMatchObject({ ok: false, status: 404 });
+  });
+
+  it("treats a sign-in wall as unconfirmed rather than broken", async () => {
+    stubFetch({ "https://example.com/private": () => new Response("", { status: 401 }) });
+    expect(await checkLink("https://example.com/private")).toMatchObject({ ok: true, status: 401 });
+  });
+});
+
+describe("crawlLinks", () => {
+  it("says the crawl was walled instead of returning an empty site", async () => {
+    stubFetch({
+      "https://manhajx.online": () =>
+        new Response(challengePage, { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge" } }),
+    });
+    expect(await crawlLinks("https://manhajx.online")).toEqual({ links: [], wall: true });
+  });
+});
+
+describe("auditSeo on a challenge page", () => {
+  it("refuses to score a bot wall", async () => {
+    stubFetch({
+      "https://manhajx.online": () =>
+        new Response(challengePage, { status: 403, headers: { "content-type": "text/html" } }),
+    });
+    const report = await auditSeo("https://manhajx.online");
+    expect(report.ok).toBe(false);
+    expect(report.error).toBe("behind bot protection");
   });
 });

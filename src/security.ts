@@ -1,4 +1,4 @@
-import { USER_AGENT, describeError, hostOf } from "./checks";
+import { USER_AGENT, describeError, detectWall, hostOf } from "./checks";
 
 /**
  * The security questions a site owner can actually answer from outside:
@@ -70,6 +70,14 @@ export async function auditSecurity(siteUrl: string): Promise<SecurityReport> {
     } as RequestInit);
     responseHeaders = response.headers;
     html = (await response.text()).slice(0, 400_000);
+    // Scoring a challenge page reports a site with no security headers at all,
+    // which is exactly the kind of alarm nobody can act on.
+    if (detectWall(response.status, response.headers, html).wall) {
+      return { ...report, error: "behind bot protection" };
+    }
+    if (!response.ok) {
+      return { ...report, error: `http ${response.status}` };
+    }
   } catch (e) {
     return { ...report, error: describeError(e) };
   }

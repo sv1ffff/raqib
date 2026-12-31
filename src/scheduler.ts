@@ -1,5 +1,5 @@
 import { all, batch, first, run } from "./db";
-import { allCloudflare, auditSeo, checkHttp, checkLink, checkSsl, extractLinks, hostOf, runCustomCheck } from "./checks";
+import { allCloudflare, auditSeo, checkHttp, checkLink, checkSsl, crawlLinks, hostOf, runCustomCheck } from "./checks";
 import { auditSecurity } from "./security";
 import { alertsPaused, deliverAlert, getSettings, randomId, type Settings } from "./alerts";
 import type { CustomCheck, Env, Incident, Site } from "./types";
@@ -55,14 +55,26 @@ async function httpPass(env: Env, now: number, settingsFor: SettingsLookup) {
 }
 
 async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promise<void> {
-  const previous = await first<{ detail: string | null; ts: number; ok: number }>(
+  const previous = await first<{ detail: string | null; ts: number; ok: number; latency_ms: number | null }>(
     env,
-    "SELECT detail, ts, ok FROM checks WHERE site_id = ? AND kind = 'http' ORDER BY ts DESC LIMIT 1",
+    "SELECT detail, ts, ok, latency_ms FROM checks WHERE site_id = ? AND kind = 'http' ORDER BY ts DESC LIMIT 1",
     [site.id],
   );
-  const result = await checkHttp(site.url);
+  let result = await checkHttp(site.url);
+  if (!result.ok) {
+    // One failed sample is not a site being down: a dropped connection, a slow
+    // origin and a proxy hiccup all look the same as an outage. Ask once more,
+    // and let the second answer be the one that counts.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const retry = await checkHttp(site.url);
+    if (retry.ok) result = retry;
+  }
   const ts = Date.now();
   const slow = result.ok && result.latency > SLOW_MS;
+  // Slow is a trend, not a sample: one 4-second answer from a cold cache is
+  // not worth a message. Two in a row is.
+  const slowBefore = !!previous && (previous.latency_ms ?? 0) > SLOW_MS;
+  const slowConfirmed = slow && (!previous || slowBefore);
   const status = !result.ok ? "down" : slow ? "slow" : "up";
   const statusChanged = site.status !== status;
   const next = ts + Math.max(1, site.interval_minutes) * 60_000;
@@ -78,6 +90,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
     chain: result.chain.slice(0, 6),
     dns: result.dns,
     fingerprint: result.fingerprint,
+    wall: result.wall,
   });
 
   await batch(env, [
@@ -122,7 +135,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
     // reports the site as it already was - which is how a change log turns into
     // noise and stops being read.
     const freshBaseline = !!previous && ts - previous.ts <= Math.max(3 * (site.interval_minutes || 5) * 60_000, 20 * 60_000);
-    const comparable = !!previous && previous.ok === 1 && result.ok;
+    const comparable = !!previous && previous.ok === 1 && result.ok && !result.wall;
     const diffs = freshBaseline && comparable ? diffAgainst(previous?.detail ?? null, result) : [];
     if (diffs.length) {
       await batch(
@@ -202,7 +215,7 @@ async function httpOne(env: Env, site: Site, settingsFor: SettingsLookup): Promi
     }
   }
 
-  if (slow) {
+  if (slowConfirmed) {
     const open = await first<Incident>(
       env,
       "SELECT * FROM incidents WHERE site_id = ? AND kind = 'slow' AND resolved_at IS NULL",
@@ -387,9 +400,16 @@ async function linkPass(env: Env, now: number, settingsFor: SettingsLookup) {
   );
 
   for (const site of crawlDue) {
-    const links = await extractLinks(site.url);
+    const crawl = await crawlLinks(site.url);
+    if (crawl.wall) {
+      // The site answers robots with a challenge, so there is nothing honest to
+      // crawl. Keep what is already known and try again later rather than
+      // reporting a site that has no links.
+      await run(env, "UPDATE sites SET next_links_at = ? WHERE id = ?", [Date.now() + 6 * 3_600_000, site.id]);
+      continue;
+    }
     await run(env, "DELETE FROM links WHERE site_id = ?", [site.id]);
-    for (const url of links) {
+    for (const url of crawl.links) {
       await run(
         env,
         "INSERT OR IGNORE INTO links (site_id, url, status, found_on) VALUES (?, ?, 'pending', ?)",
@@ -407,10 +427,13 @@ async function linkPass(env: Env, now: number, settingsFor: SettingsLookup) {
 
   for (const link of pending) {
     const result = await checkLink(link.url);
+    // "blocked" is its own answer: the link was not confirmed broken, it was
+    // not confirmed either. It never alerts, and the dashboard says so.
+    const status = result.wall ? "blocked" : result.ok ? "ok" : "broken";
     await run(
       env,
       "UPDATE links SET status = ?, http_status = ?, ok = ?, checked_at = ? WHERE id = ?",
-      [result.ok ? "ok" : "broken", result.status, result.ok ? 1 : 0, Date.now(), link.id],
+      [status, result.status, result.ok ? 1 : 0, Date.now(), link.id],
     );
   }
 

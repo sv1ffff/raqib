@@ -2,6 +2,49 @@ export const USER_AGENT = "Raqib/1.0 (+https://raqib.saiff.cyou)";
 const HTTP_TIMEOUT_MS = 15000;
 const MAX_HTML_BYTES = 400_000;
 
+/**
+ * Cloudflare answers a robot with a wall instead of the site: a managed
+ * challenge comes back 403, "I'm under attack" mode 503, a rate rule 429, and
+ * every one of them carries the same "Just a moment..." page. None of that says
+ * anything about whether a page exists. A monitor that reads it as a failure
+ * reports broken links and outages nobody can see in a browser, so every check
+ * asks this question first.
+ */
+const WALL_STATUSES = new Set([401, 403, 405, 429, 503]);
+
+const WALL_MARKERS: RegExp[] = [
+  /just a moment\.\.\./i,
+  /checking your browser before accessing/i,
+  /enable javascript and cookies to continue/i,
+  /cf-browser-verification/i,
+  /\/cdn-cgi\/challenge-platform/i,
+  /cf_chl_/i,
+  /attention required!?\s*\|\s*cloudflare/i,
+  /verifying you are human/i,
+  /ddos-guard/i,
+];
+
+const WALL_TITLES = /just a moment|attention required|security check|verifying you are human|access denied/i;
+
+export type Wall = { wall: boolean; vendor: string | null };
+
+/** Is this response a bot-protection interstitial rather than the site itself? */
+export function detectWall(status: number | null, headers: Headers | null, body: string | null): Wall {
+  if (headers?.get("cf-mitigated")) return { wall: true, vendor: "cloudflare" };
+  const sample = (body ?? "").slice(0, 20_000);
+  if (!sample) return { wall: false, vendor: null };
+  const hit = WALL_MARKERS.find((marker) => marker.test(sample));
+  if (!hit) return { wall: false, vendor: null };
+  if (status !== null && status !== 200 && !WALL_STATUSES.has(status)) return { wall: false, vendor: null };
+  if (status === 200) {
+    // A page that merely talks about challenges is not one: only the
+    // interstitial's own title counts.
+    const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(sample)?.[1] ?? "";
+    if (!WALL_TITLES.test(title)) return { wall: false, vendor: null };
+  }
+  return { wall: true, vendor: /ddos-guard/i.test(sample) ? "ddos-guard" : "cloudflare" };
+}
+
 export type Hop = { url: string; status: number; ms: number };
 
 export type DnsInfo = { ms: number | null; v4: string[]; v6: string[]; error: string | null };
@@ -23,6 +66,8 @@ export type HttpResult = {
   finalUrl: string | null;
   /** What the page said and what the server answered with, for change detection. */
   fingerprint: Fingerprint | null;
+  /** The answer was a bot-protection challenge, not the site: up, but unreadable. */
+  wall: boolean;
 };
 
 export type Fingerprint = {
@@ -133,6 +178,7 @@ export async function checkHttp(url: string): Promise<HttpResult> {
   let truncated = false;
   let contentType: string | null = null;
   let fingerprint: Fingerprint | null = null;
+  let pageText = "";
   if (response) {
     contentType = response.headers.get("content-type");
     const declared = Number(response.headers.get("content-length") ?? "");
@@ -159,6 +205,7 @@ export async function checkHttp(url: string): Promise<HttpResult> {
         await reader.cancel();
         if (looksHtml && chunks.length) {
           const text = new TextDecoder().decode(concat(chunks)).slice(0, BODY_CAP);
+          pageText = text;
           fingerprint = fingerprintOf(text, response.headers);
         }
       } catch {
@@ -170,7 +217,8 @@ export async function checkHttp(url: string): Promise<HttpResult> {
   const total = Date.now() - started;
   const status = response ? response.status : null;
   const blocked = status === 401 || status === 403 || status === 429;
-  const ok = (status !== null && status >= 200 && status < 400) || blocked;
+  const wall = detectWall(status, response?.headers ?? null, pageText);
+  const ok = wall.wall || (status !== null && status >= 200 && status < 400) || blocked;
   let dns: DnsInfo | null = null;
   try {
     dns = await dnsPromise;
@@ -182,7 +230,13 @@ export async function checkHttp(url: string): Promise<HttpResult> {
     ok,
     status,
     latency: ttfb ?? total,
-    error: ok ? (blocked ? `http ${status} — access blocked` : null) : error ?? httpError(status),
+    error: ok
+      ? wall.wall
+        ? null
+        : blocked
+          ? `http ${status} — access blocked`
+          : null
+      : error ?? httpError(status),
     ttfb,
     total,
     bytes,
@@ -191,7 +245,10 @@ export async function checkHttp(url: string): Promise<HttpResult> {
     dns,
     contentType,
     finalUrl: chain.length ? chain[chain.length - 1].url : null,
-    fingerprint,
+    // A challenge page is not the site's content, so it must never become the
+    // baseline the next change is measured against.
+    fingerprint: wall.wall ? null : fingerprint,
+    wall: wall.wall,
   };
 }
 
@@ -412,6 +469,10 @@ export async function auditSeo(siteUrl: string): Promise<SeoReport> {
       cf: { cacheTtl: 0 },
     } as RequestInit);
     if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      if (detectWall(response.status, response.headers, text).wall) {
+        return { ...empty, error: "behind bot protection" };
+      }
       return { ...empty, error: `http ${response.status}` };
     }
     const reader = response.body?.getReader();
@@ -434,6 +495,8 @@ export async function auditSeo(siteUrl: string): Promise<SeoReport> {
   }
 
   const head = html.slice(0, MAX_HTML_BYTES);
+  // An SEO audit of a challenge page scores the challenge, not the site.
+  if (detectWall(200, null, head).wall) return { ...empty, error: "behind bot protection" };
   const title = matchText(head, /<title[^>]*>([\s\S]*?)<\/title>/i);
   const description = matchAttr(head, /<meta[^>]+name=["']description["'][^>]*>/i, "content");
   const canonical = matchAttr(head, /<link[^>]+rel=["']canonical["'][^>]*>/i, "href");
@@ -575,7 +638,7 @@ function codePoint(value: number): string {
 /* Link crawler                                                       */
 /* ------------------------------------------------------------------ */
 
-export async function extractLinks(siteUrl: string): Promise<string[]> {
+export async function crawlLinks(siteUrl: string): Promise<{ links: string[]; wall: boolean }> {
   let html = "";
   try {
     const response = await fetch(siteUrl, {
@@ -585,12 +648,15 @@ export async function extractLinks(siteUrl: string): Promise<string[]> {
       cf: { cacheTtl: 0 },
     } as RequestInit);
     if (!response.ok) {
-      await response.body?.cancel();
-      return [];
+      const text = await response.text().catch(() => "");
+      return { links: [], wall: detectWall(response.status, response.headers, text).wall };
     }
     html = (await response.text()).slice(0, MAX_HTML_BYTES);
+    // A challenge served with a 200 is still a challenge: crawling it would
+    // report a site with no links at all.
+    if (detectWall(response.status, response.headers, html).wall) return { links: [], wall: true };
   } catch {
-    return [];
+    return { links: [], wall: false };
   }
   const base = new URL(siteUrl);
   const found = new Set<string>();
@@ -617,31 +683,96 @@ export async function extractLinks(siteUrl: string): Promise<string[]> {
     found.add(normalized);
     if (found.size >= 60) break;
   }
-  return [...found];
+  return { links: [...found], wall: false };
 }
 
-export async function checkLink(url: string): Promise<{ status: number | null; ok: boolean; note: string | null }> {
-  const attempt = async (method: string) => {
-    const response = await fetch(url, {
-      method,
-      redirect: "follow",
-      headers: { "user-agent": USER_AGENT, accept: "*/*" },
-      signal: AbortSignal.timeout(12000),
-      cf: { cacheTtl: 0 },
-    } as RequestInit);
-    await response.body?.cancel();
-    return response.status;
-  };
-  try {
-    let status = await attempt("HEAD");
-    if (status === 405 || status === 403 || status === 501) {
-      status = await attempt("GET");
+export async function extractLinks(siteUrl: string): Promise<string[]> {
+  return (await crawlLinks(siteUrl)).links;
+}
+
+export type LinkResult = { status: number | null; ok: boolean; note: string | null; wall: boolean };
+
+const LINK_BODY_CAP = 64_000;
+
+async function linkAttempt(
+  url: string,
+  method: "HEAD" | "GET",
+): Promise<{ status: number; headers: Headers; body: string }> {
+  const response = await fetch(url, {
+    method,
+    redirect: "follow",
+    headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
+    signal: AbortSignal.timeout(12000),
+    cf: { cacheTtl: 0 },
+  } as RequestInit);
+  const status = response.status;
+  const headers = response.headers;
+  let body = "";
+  const type = headers.get("content-type") ?? "";
+  if (method === "GET" && (/text\/html/i.test(type) || status >= 400)) {
+    const reader = response.body?.getReader();
+    if (reader) {
+      const decoder = new TextDecoder();
+      let size = 0;
+      try {
+        while (size < LINK_BODY_CAP) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          body += decoder.decode(value, { stream: true });
+        }
+        await reader.cancel();
+      } catch {
+        /* body ended early: the words we got are enough to judge a challenge */
+      }
     }
-    const blocked = status === 401 || status === 403 || status === 429;
-    const ok = blocked || (status >= 200 && status < 400);
-    return { status, ok, note: blocked ? "blocked" : null };
+  } else {
+    try {
+      await response.body?.cancel();
+    } catch {
+      /* already closed */
+    }
+  }
+  return { status, headers, body };
+}
+
+/**
+ * A link is broken when the server says the page is not there. It is not broken
+ * when the server says it will not talk to a robot, and it is not broken on the
+ * strength of one answer: a slow origin, a dropped connection and a proxy
+ * hiccup all look like a 500 the first time.
+ */
+export async function checkLink(url: string): Promise<LinkResult> {
+  const classify = (status: number, headers: Headers, body: string): LinkResult => {
+    if (detectWall(status, headers, body).wall) {
+      return { status, ok: true, note: "behind bot protection", wall: true };
+    }
+    if (status >= 200 && status < 400) return { status, ok: true, note: null, wall: false };
+    if (status === 401 || status === 403 || status === 429) {
+      return { status, ok: true, note: "asks for a sign-in or blocks the request", wall: false };
+    }
+    return { status, ok: false, note: `http ${status}`, wall: false };
+  };
+
+  try {
+    let attempt = await linkAttempt(url, "HEAD");
+    if (attempt.status === 400 || attempt.status === 403 || attempt.status === 405 || attempt.status === 429 || attempt.status === 501 || attempt.status === 503) {
+      attempt = await linkAttempt(url, "GET");
+    }
+    const first = classify(attempt.status, attempt.headers, attempt.body);
+    if (first.ok) return first;
+
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const second = await linkAttempt(url, "GET");
+    return classify(second.status, second.headers, second.body);
   } catch (e) {
-    return { status: null, ok: false, note: describeError(e) };
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const retry = await linkAttempt(url, "GET");
+      return classify(retry.status, retry.headers, retry.body);
+    } catch (retryError) {
+      return { status: null, ok: false, note: describeError(retryError ?? e), wall: false };
+    }
   }
 }
 
